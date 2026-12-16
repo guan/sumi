@@ -36,10 +36,12 @@ The first build takes a while because it compiles every dependency. Later builds
 ### 3. What to check
 
 - [ ] A window titled "sumi" opens
-- [ ] Issues appear under Inbox / Open / 完了 (done), and 再読み込み (reload) fetches them again
+- [ ] Issues appear under Inbox / Open / 完了 (done), and the reload button fetches them again
+- [ ] `Esc` moves to the list, `j` / `k` move the selection, `1` / `2` / `3` switch views, and `n` returns to the input
+- [ ] The colors follow the system light / dark appearance
 - [ ] Japanese text can be entered through the IME
 - [ ] The Enter that confirms an IME conversion does not add the todo; the next Enter does
-- [ ] The 追加 (add) button also adds the todo, and you can keep typing afterwards
+- [ ] You can keep typing right after adding a todo
 - [ ] Closing the window quits the app
 
 ## Development
