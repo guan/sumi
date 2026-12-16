@@ -10,6 +10,7 @@ use crate::{INBOX_LABEL, drafts::Draft};
 const DEFAULT_REPO: &str = "guan/todos";
 const PER_PAGE: usize = 100;
 const API: &str = "https://api.github.com";
+const UNCONFIRMED: &str = "GitHubで変更されたことを確認できませんでした";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Issue {
@@ -35,7 +36,24 @@ pub struct Label {
     pub name: String,
 }
 
+/// A change to one aspect of an issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    State(State),
+    /// Whether the issue has the inbox label.
+    Inbox(bool),
+}
+
 impl Issue {
+    pub fn set_inbox(&mut self, inbox: bool) {
+        self.labels.retain(|label| label.name != INBOX_LABEL);
+        if inbox {
+            self.labels.push(Label {
+                name: INBOX_LABEL.into(),
+            });
+        }
+    }
+
     pub fn has_label(&self, name: &str) -> bool {
         self.labels.iter().any(|label| label.name == name)
     }
@@ -90,9 +108,44 @@ pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, String> {
     Ok(tidy(issues))
 }
 
-/// Closes or reopens an issue. Sends only the state, so other edits are left alone.
-pub fn set_state(repo: &str, number: u64, state: State) -> Result<(), String> {
-    patch_state(API, &token()?, repo, number, state)
+/// Sends only what changed, so edits made elsewhere are left alone.
+pub fn edit(repo: &str, number: u64, edit: Edit) -> Result<(), String> {
+    let token = token()?;
+    match edit {
+        Edit::State(state) => patch_state(API, &token, repo, number, state),
+        Edit::Inbox(inbox) => set_inbox(API, &token, repo, number, inbox),
+    }
+}
+
+/// Adds or removes the inbox label alone, without replacing the others.
+fn set_inbox(api: &str, token: &str, repo: &str, number: u64, inbox: bool) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Body {
+        labels: [&'static str; 1],
+    }
+    let agent = agent();
+    let url = format!("{api}/repos/{repo}/issues/{number}/labels");
+    let result = if inbox {
+        with_headers(agent.post(&url), token).send_json(Body {
+            labels: [INBOX_LABEL],
+        })
+    } else {
+        with_headers(agent.delete(format!("{url}/{INBOX_LABEL}")), token).call()
+    };
+    let labels: Vec<Label> = match result {
+        Ok(mut response) => response
+            .body_mut()
+            .read_json()
+            .map_err(|error| describe(&error, repo))?,
+        // Also returned when the label is already gone, so look at what is there now.
+        Err(ureq::Error::StatusCode(404)) if !inbox => get(&agent, &url, token, repo)?,
+        Err(error) => return Err(describe(&error, repo)),
+    };
+    if labels.iter().any(|label| label.name == INBOX_LABEL) == inbox {
+        Ok(())
+    } else {
+        Err(UNCONFIRMED.into())
+    }
 }
 
 fn patch_state(
@@ -115,7 +168,7 @@ fn patch_state(
     if issue.number == number && issue.state == state {
         Ok(())
     } else {
-        Err("GitHubで変更されたことを確認できませんでした".into())
+        Err(UNCONFIRMED.into())
     }
 }
 
@@ -413,7 +466,8 @@ mod tests {
                 let mut received = String::new();
                 let mut buffer = [0; 1024];
                 let complete = |received: &str| {
-                    received.ends_with("\r\n\r\n") && received.starts_with("GET")
+                    received.ends_with("\r\n\r\n")
+                        && (received.starts_with("GET") || received.starts_with("DELETE"))
                         || received.ends_with('}')
                 };
                 while !complete(&received) {
@@ -549,5 +603,30 @@ mod tests {
         assert_eq!(split("#dev a #dev b"), ("a b".into(), vec!["dev".into()]));
         assert_eq!(split("C# a  #1 #x"), ("C# a  #1 #x".into(), vec![]));
         assert_eq!(split("#dev"), ("#dev".into(), vec![]));
+    }
+
+    #[test]
+    fn set_inbox_touches_only_that_label() {
+        let both = r#"[{"name": "dev"}, {"name": "inbox"}]"#;
+        let (api, server) = serve(&[("200 OK", both.into())]);
+        assert_eq!(set_inbox(&api, "t", "o/r", 7, true), Ok(()));
+        let request = &server.join().unwrap()[0];
+        assert!(request.starts_with("POST /repos/o/r/issues/7/labels HTTP/1.1"));
+        assert_eq!(sent_json(request), serde_json::json!({"labels": ["inbox"]}));
+
+        let (api, server) = serve(&[("200 OK", r#"[{"name": "dev"}]"#.into())]);
+        assert_eq!(set_inbox(&api, "t", "o/r", 7, false), Ok(()));
+        let request = &server.join().unwrap()[0];
+        assert!(request.starts_with("DELETE /repos/o/r/issues/7/labels/inbox HTTP/1.1"));
+    }
+
+    #[test]
+    fn removing_a_label_that_is_already_gone_succeeds() {
+        for (labels, expected) in [("[]", true), (r#"[{"name": "inbox"}]"#, false)] {
+            let (api, server) = serve(&[("404 Not Found", "{}".into()), ("200 OK", labels.into())]);
+            let result = set_inbox(&api, "t", "o/r", 7, false);
+            assert_eq!(result.is_ok(), expected);
+            server.join().unwrap();
+        }
     }
 }

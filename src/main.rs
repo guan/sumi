@@ -9,7 +9,7 @@ mod pending;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use drafts::Draft;
-use github::{Issue, SendError, State};
+use github::{Edit, Issue, SendError, State};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _, Theme,
     button::{Button, ButtonVariants as _},
@@ -37,6 +37,7 @@ gpui_kit::actions!(
     sumi,
     [
         ToggleDone,
+        ToggleInbox,
         Resend,
         Rewrite,
         SelectNext,
@@ -60,6 +61,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("k", SelectPrevious, list),
         KeyBinding::new("up", SelectPrevious, list),
         KeyBinding::new("x", ToggleDone, list),
+        KeyBinding::new("m", ToggleInbox, list),
         KeyBinding::new("enter", Resend, list),
         KeyBinding::new("e", Rewrite, list),
         KeyBinding::new("n", FocusInput, list),
@@ -89,7 +91,7 @@ const SEAL_TIME: Duration = Duration::from_millis(650);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Fetch = Arc<dyn Fn() -> Result<Vec<Issue>, String> + Send + Sync>;
-type SetState = Arc<dyn Fn(u64, State) -> Result<(), String> + Send + Sync>;
+type Apply = Arc<dyn Fn(u64, Edit) -> Result<(), String> + Send + Sync>;
 type Create = Arc<dyn Fn(&Draft) -> Result<Issue, SendError> + Send + Sync>;
 
 #[derive(Clone)]
@@ -98,13 +100,15 @@ struct Backend {
     create: Create,
     /// Where unsent todos are kept. `None` if there is no place for them.
     drafts: Option<PathBuf>,
-    set_state: SetState,
+    apply: Apply,
     pending: Pending,
 }
 
-/// A state change made here that a running reload may not know about yet.
+/// Edits made here that a running reload may not know about yet.
+#[derive(Default)]
 struct Change {
-    state: State,
+    state: Option<State>,
+    inbox: Option<bool>,
     sending: bool,
     /// The seal is showing, and the row has not moved to the done view yet.
     sealing: bool,
@@ -182,6 +186,17 @@ impl Row {
                 State::Closed => Mark::Done,
                 State::Open => Mark::Todo { priority },
             },
+        }
+    }
+}
+
+fn apply_edit(issues: &mut Vec<Issue>, number: u64, edit: Edit) {
+    match edit {
+        Edit::State(state) => move_to_state(issues, number, state),
+        Edit::Inbox(inbox) => {
+            if let Some(issue) = issues.iter_mut().find(|issue| issue.number == number) {
+                issue.set_inbox(inbox);
+            }
         }
     }
 }
@@ -320,8 +335,13 @@ impl Sumi {
             if !issues.iter().any(|issue| issue.number == number) {
                 issues.extend(current.filter(|issue| issue.number == number).cloned());
             }
-            if !change.sealing {
-                move_to_state(&mut issues, number, change.state);
+            if let Some(inbox) = change.inbox {
+                apply_edit(&mut issues, number, Edit::Inbox(inbox));
+            }
+            if let Some(state) = change.state
+                && !change.sealing
+            {
+                apply_edit(&mut issues, number, Edit::State(state));
             }
         }
         self.keeping_selection(|this| {
@@ -351,53 +371,78 @@ impl Sumi {
         }
     }
 
-    fn set_issue_state(&mut self, number: u64, state: State) {
+    fn edit_issue(&mut self, number: u64, edit: Edit) {
         self.keeping_selection(|this| {
             if let Some(issues) = &mut this.issues {
-                move_to_state(issues, number, state);
+                apply_edit(issues, number, edit);
             }
         });
     }
 
-    fn toggle_selected(&mut self, _: &ToggleDone, _: &mut Window, cx: &mut Context<Self>) {
+    fn selected_issue(&self) -> Option<&Issue> {
         let rows = self.rows(self.view);
-        if let Some(number) = rows
-            .get(self.selected[self.view as usize])
-            .and_then(|row| row.number)
-        {
-            self.toggle(number, cx);
+        let number = rows.get(self.selected[self.view as usize])?.number?;
+        self.issues.iter().flatten().find(|i| i.number == number)
+    }
+
+    fn toggle_done_selected(&mut self, _: &ToggleDone, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(number) = self.selected_issue().map(|issue| issue.number) {
+            self.toggle_done(number, cx);
         }
     }
 
-    /// Changes the screen first and sends right away. Puts it back if that fails.
-    fn toggle(&mut self, number: u64, cx: &mut Context<Self>) {
-        if self
-            .changes
-            .get(&number)
-            .is_some_and(|change| change.sending || change.sealing)
-        {
+    fn toggle_done(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some(issue) = self.issues.iter().flatten().find(|i| i.number == number) else {
             return;
-        }
+        };
+        let (state, name) = match issue.state {
+            State::Open => (State::Closed, "完了に"),
+            State::Closed => (State::Open, "再開"),
+        };
+        let undo = Edit::State(issue.state);
+        self.apply(number, Edit::State(state), undo, name, cx);
+    }
+
+    /// Moves a todo between the inbox and the open view.
+    fn toggle_inbox_selected(&mut self, _: &ToggleInbox, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(issue) = self.selected_issue().filter(|i| i.state == State::Open) else {
+            return;
+        };
+        let inbox = issue.has_label(INBOX_LABEL);
+        let name = if inbox {
+            "Openへ移動"
+        } else {
+            "Inboxへ移動"
+        };
+        let number = issue.number;
+        self.apply(number, Edit::Inbox(!inbox), Edit::Inbox(inbox), name, cx);
+    }
+
+    /// Changes the screen first and sends right away. Puts it back with `undo` if that fails.
+    fn apply(
+        &mut self,
+        number: u64,
+        edit: Edit,
+        undo: Edit,
+        name: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(issue) = self.issues.iter().flatten().find(|i| i.number == number) else {
             return;
         };
         let title = issue.title.clone();
-        let before = issue.state;
-        let (state, verb) = match before {
-            State::Open => (State::Closed, "完了に"),
-            State::Closed => (State::Open, "再開"),
-        };
-        let sealing = state == State::Closed;
-        self.changes.insert(
-            number,
-            Change {
-                state,
-                sending: true,
-                sealing,
-            },
-        );
+        let change = self.changes.entry(number).or_default();
+        if change.sending || change.sealing {
+            return;
+        }
+        change.sending = true;
+        match edit {
+            Edit::State(state) => change.state = Some(state),
+            Edit::Inbox(inbox) => change.inbox = Some(inbox),
+        }
         self.error = None;
-        if sealing {
+        if edit == Edit::State(State::Closed) {
+            change.sealing = true;
             let timer = cx.background_executor().timer(SEAL_TIME);
             cx.spawn(async move |this, cx| {
                 timer.await;
@@ -406,33 +451,35 @@ impl Sumi {
             })
             .detach();
         } else {
-            self.set_issue_state(number, state);
+            self.edit_issue(number, edit);
         }
         cx.notify();
 
-        let set_state = self.backend.set_state.clone();
+        let apply = self.backend.apply.clone();
         let guard = self.backend.pending.start();
         let result = cx.background_executor().spawn(async move {
             let _guard = guard;
-            set_state(number, state)
+            apply(number, edit)
         });
         cx.spawn(async move |this, cx| {
             let result = result.await;
             this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        if let Some(change) = this.changes.get_mut(&number) {
-                            change.sending = false;
+                if let Some(change) = this.changes.get_mut(&number) {
+                    change.sending = false;
+                    if result.is_err() {
+                        change.sealing = false;
+                        match edit {
+                            Edit::State(_) => change.state = None,
+                            Edit::Inbox(_) => change.inbox = None,
                         }
-                        this.forget_settled(number);
-                    }
-                    Err(error) => {
-                        this.changes.remove(&number);
-                        this.set_issue_state(number, before);
-                        this.error =
-                            Some(format!("「{title}」を{verb}できませんでした。{error}").into());
                     }
                 }
+                if let Err(error) = result {
+                    this.edit_issue(number, undo);
+                    this.error =
+                        Some(format!("「{title}」を{name}できませんでした。{error}").into());
+                }
+                this.forget_settled(number);
                 cx.notify();
             })
             .ok();
@@ -446,7 +493,7 @@ impl Sumi {
             return;
         };
         change.sealing = false;
-        self.set_issue_state(number, State::Closed);
+        self.edit_issue(number, Edit::State(State::Closed));
         self.forget_settled(number);
         cx.notify();
     }
@@ -793,7 +840,7 @@ impl Sumi {
                                 cx.stop_propagation();
                                 window.focus(&this.list_focus, cx);
                                 this.select(index, cx);
-                                this.toggle(number, cx);
+                                this.toggle_done(number, cx);
                             }))
                     })
                     .child(render_mark(row.mark, colors)),
@@ -943,7 +990,8 @@ impl Render for Sumi {
                     .track_focus(&self.list_focus)
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::select_previous))
-                    .on_action(cx.listener(Self::toggle_selected))
+                    .on_action(cx.listener(Self::toggle_done_selected))
+                    .on_action(cx.listener(Self::toggle_inbox_selected))
                     .on_action(cx.listener(Self::resend_selected))
                     .on_action(cx.listener(Self::rewrite_selected))
                     .on_action(cx.listener(Self::focus_input))
@@ -985,7 +1033,14 @@ impl Render for Sumi {
                         } else if self.view == View::Done {
                             hints.child(render_hint("x", "再開", colors))
                         } else {
-                            hints.child(render_hint("x", "完了", colors))
+                            let destination = if self.view == View::Inbox {
+                                "Openへ"
+                            } else {
+                                "Inboxへ"
+                            };
+                            hints
+                                .child(render_hint("x", "完了", colors))
+                                .child(render_hint("m", destination, colors))
                         }
                     })
                     .child(render_hint("n", "書く", colors))
@@ -1030,8 +1085,8 @@ fn main() {
                     .ok()
                     .and_then(|repo| drafts::path(&repo)),
                 fetch: Arc::new(|| github::fetch_issues(&github::repo_from_env()?)),
-                set_state: Arc::new(|number, state| {
-                    github::set_state(&github::repo_from_env()?, number, state)
+                apply: Arc::new(|number, edit| {
+                    github::edit(&github::repo_from_env()?, number, edit)
                 }),
                 pending: Pending::default(),
             };
@@ -1070,11 +1125,11 @@ mod tests {
 
     fn open_backend(
         fetch: Fetch,
-        set_state: SetState,
+        apply: Apply,
         cx: &mut TestAppContext,
     ) -> (Entity<Sumi>, &mut VisualTestContext) {
         let create: Create = Arc::new(|_| Err(not_sent()));
-        open_full(fetch, set_state, create, None, cx)
+        open_full(fetch, apply, create, None, cx)
     }
 
     fn not_sent() -> SendError {
@@ -1094,7 +1149,7 @@ mod tests {
 
     fn open_full(
         fetch: Fetch,
-        set_state: SetState,
+        apply: Apply,
         create: Create,
         drafts: Option<PathBuf>,
         cx: &mut TestAppContext,
@@ -1103,7 +1158,7 @@ mod tests {
             fetch,
             create,
             drafts,
-            set_state,
+            apply,
             pending: Pending::default(),
         };
         cx.update(|cx| {
@@ -1279,11 +1334,11 @@ mod tests {
     fn x_completes_after_the_seal_and_reopens(cx: &mut TestAppContext) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
-        let set_state: SetState = Arc::new(move |number, state| {
-            log.lock().unwrap().push((number, state));
+        let apply: Apply = Arc::new(move |number, edit| {
+            log.lock().unwrap().push((number, edit));
             Ok(())
         });
-        let (sumi, cx) = open_backend(Arc::new(|| Ok(priority_issues())), set_state, cx);
+        let (sumi, cx) = open_backend(Arc::new(|| Ok(priority_issues())), apply, cx);
         cx.run_until_parked();
 
         // The second `x` falls on a row that is already being completed.
@@ -1310,7 +1365,10 @@ mod tests {
         });
         assert_eq!(
             *sent.lock().unwrap(),
-            [(3, State::Closed), (3, State::Open)]
+            [
+                (3, Edit::State(State::Closed)),
+                (3, Edit::State(State::Open))
+            ]
         );
     }
 
@@ -1346,7 +1404,7 @@ mod tests {
         sumi.update(cx, |sumi, cx| {
             // As if a reload had started before the todo was completed.
             sumi.loading = true;
-            sumi.toggle(3, cx);
+            sumi.toggle_done(3, cx);
         });
         cx.run_until_parked();
         cx.executor().advance_clock(SEAL_TIME);
@@ -1446,6 +1504,73 @@ mod tests {
             assert_eq!(sumi.drafts.len(), 1);
             assert_eq!(sumi.drafts[0].text, "b");
             assert_eq!(numbers(sumi, View::Inbox), [10, 9]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn m_moves_between_inbox_and_open(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape m");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert!(numbers(sumi, View::Inbox).is_empty());
+            assert_eq!(numbers(sumi, View::Open), [3, 2]);
+            assert!(sumi.changes.is_empty());
+        });
+
+        cx.simulate_keystrokes("2 j m");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Inbox), [2]);
+            assert_eq!(numbers(sumi, View::Open), [3]);
+        });
+
+        // Done todos are not moved.
+        cx.simulate_keystrokes("3 m");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Done), [1]);
+            assert!(sumi.issues_in(View::Done).all(|i| i.has_label(INBOX_LABEL)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn failed_move_puts_the_todo_back(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_backend(
+            Arc::new(|| Ok(issues())),
+            Arc::new(|_, _| Err("失敗".into())),
+            cx,
+        );
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape m");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Inbox), [3]);
+            assert!(sumi.error.as_ref().unwrap().contains("Openへ移動"));
+            assert!(sumi.changes.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stale_reload_keeps_both_a_move_and_a_completion(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        cx.run_until_parked();
+
+        sumi.update(cx, |sumi, _| sumi.loading = true);
+        cx.simulate_keystrokes("escape m");
+        cx.run_until_parked();
+        sumi.update(cx, |sumi, cx| sumi.toggle_done(3, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(SEAL_TIME);
+        cx.run_until_parked();
+        sumi.update(cx, |sumi, _| {
+            sumi.replace_issues(issues());
+            assert_eq!(numbers(sumi, View::Done), [3, 1]);
+            let issue = sumi.issues_in(View::Done).next().unwrap();
+            assert!(!issue.has_label(INBOX_LABEL));
         });
     }
 }
