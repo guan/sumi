@@ -12,15 +12,18 @@ const PER_PAGE: usize = 100;
 const API: &str = "https://api.github.com";
 const UNCONFIRMED: &str = "GitHubで変更されたことを確認できませんでした";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Issue {
     pub number: u64,
     pub title: String,
     pub state: State,
     pub closed_at: Option<String>,
     pub labels: Vec<Label>,
+    /// Not cached: it is only compared with drafts, right after fetching.
+    #[serde(skip_serializing)]
     body: Option<String>,
     /// Present only for PRs, which the issue list API also returns.
+    #[serde(skip_serializing)]
     pull_request: Option<serde::de::IgnoredAny>,
 }
 
@@ -31,7 +34,7 @@ pub enum State {
     Closed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Label {
     pub name: String,
 }
