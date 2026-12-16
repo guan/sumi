@@ -1,48 +1,48 @@
 # sumi
 
-GitHub issueを裏側に使う、個人用の速いtodoアプリ。名前は「済み」から。
-[GPUI](https://gpui.rs/) と [GPUI Kit](https://github.com/longbridge/gpui-kit) で作っている。
+A fast, personal todo app backed by GitHub issues. The name comes from the Japanese 済み (*sumi*, "done").
+Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
-いまはissueの一覧を読み取って表示する段階。追加した内容は「未送信」と表示するだけで、保存も送信もされない。
-対象のリポジトリは `guan/todos`。環境変数 `SUMI_REPO`（`owner/name`）で変えられる。
-コンセプトと決定事項は [docs/CONCEPT.md](docs/CONCEPT.md) を参照。
+The app currently reads issues and displays them. Todos you add are only marked 未送信 (unsent); they are neither saved nor sent.
+It reads from `guan/todos` by default. Set the `SUMI_REPO` environment variable (`owner/name`) to use another repository.
+See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design decisions.
 
-## Macで動かす
+## Running on a Mac
 
-### 1. 準備（初回のみ）
+### 1. Setup (first time only)
 
-1. Command Line Toolsを入れる（Xcode本体はなくてもよい）
+1. Install the Command Line Tools (the full Xcode is not required)
 
    ```bash
    xcode-select --install
    ```
 
-2. [rustup](https://rustup.rs/) でRustを入れ、ターミナルを開き直す
+2. Install Rust with [rustup](https://rustup.rs/), then reopen the terminal
 
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
 
-3. [GitHub CLI](https://cli.github.com/) を入れてログインする（`gh auth login`）
+3. Install the [GitHub CLI](https://cli.github.com/) and log in (`gh auth login`)
 
-### 2. 取得して実行
+### 2. Clone and run
 
 ```bash
 gh repo clone guan/sumi && cd sumi && cargo run
 ```
 
-初回は依存ライブラリをすべてビルドするため時間がかかる。2回目以降は速い。
+The first build takes a while because it compiles every dependency. Later builds are fast.
 
-### 3. 確認すること
+### 3. What to check
 
-- [ ] 「sumi」というウィンドウが開く
-- [ ] Inbox / Open / 完了 にissueが並び、「再読み込み」で取り直せる
-- [ ] 日本語を変換して入力できる
-- [ ] 変換を確定するEnterでは追加されず、その次のEnterで追加される
-- [ ] 「追加」ボタンでも追加でき、続けて入力できる
-- [ ] ウィンドウを閉じるとアプリが終了する
+- [ ] A window titled "sumi" opens
+- [ ] Issues appear under Inbox / Open / 完了 (done), and 再読み込み (reload) fetches them again
+- [ ] Japanese text can be entered through the IME
+- [ ] The Enter that confirms an IME conversion does not add the todo; the next Enter does
+- [ ] The 追加 (add) button also adds the todo, and you can keep typing afterwards
+- [ ] Closing the window quits the app
 
-## 開発
+## Development
 
 ```bash
 cargo fmt --check
@@ -50,13 +50,13 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-テストは画面のない環境でも動く。
+The tests also run in environments without a display.
 
-Macでは、`gpui-kit` のdriver機能で実際の画面を操作して撮影できる。
+On a Mac, the `gpui-kit` driver can operate the real window and take screenshots.
 
 ```bash
 printf 'wait 5000\nscreenshot /tmp/sumi.png\nquit\n' | GPUI_KIT_DRIVER=stdin cargo run --features gpui-kit/driver
 ```
 
-Macでのビルド確認は、GitHubのActionsから `check` を手動で実行する。
-privateリポジトリではActionsの利用枠を消費するため、自動では実行しない。
+To check the Mac build in CI, run the `check` workflow manually from GitHub Actions.
+It does not run automatically because private repositories consume the Actions quota.

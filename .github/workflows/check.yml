@@ -1,6 +1,6 @@
 name: check
 
-# privateリポジトリではActionsの利用枠を消費するため、手動実行のみ。
+# Manual runs only: private repositories consume the Actions quota.
 on: workflow_dispatch
 
 permissions:

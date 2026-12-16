@@ -1,4 +1,4 @@
-// gpui-kitのマクロは `gpui::` を参照するため、別名を用意しておく。
+// gpui-kit macros refer to `gpui::`, so provide an alias.
 extern crate gpui_kit as gpui;
 
 mod github;
@@ -19,7 +19,7 @@ use gpui_kit::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
-/// 未整理のtodoに付くラベル。
+/// Label for todos that have not been triaged yet.
 const INBOX_LABEL: &str = "inbox";
 
 type Fetch = Arc<dyn Fn() -> Result<Vec<Issue>, String> + Send + Sync>;
@@ -53,9 +53,9 @@ impl View {
 
 struct Sumi {
     input: Entity<InputState>,
-    /// 追加した内容。送信はまだ作っていないため、メモリ上だけに持つ。
+    /// Added todos. Sending is not implemented yet, so they live only in memory.
     unsent: Vec<SharedString>,
-    /// 一度も取得できていない間は `None`。
+    /// `None` until the first successful fetch.
     issues: Option<Vec<Issue>>,
     view: View,
     loading: bool,
@@ -88,7 +88,7 @@ impl Sumi {
         this
     }
 
-    /// 裏側で一覧を取り直す。失敗したら、今の一覧を残したまま知らせる。
+    /// Refetches the list in the background. On failure, keeps the current list and shows the error.
     fn reload(&mut self, cx: &mut Context<Self>) {
         if self.loading {
             return;
@@ -124,7 +124,7 @@ impl Sumi {
     }
 
     fn tab_label(&self, view: View) -> String {
-        // 完了は最近の分しか取得していないため、件数を出さない。
+        // Only recent done issues are fetched, so a count would be misleading.
         if self.issues.is_none() || view == View::Done {
             view.name().into()
         } else {
@@ -136,13 +136,13 @@ impl Sumi {
         let title = self.input.read(cx).value().trim().to_string();
         if !title.is_empty() {
             self.unsent.insert(0, title.into());
-            // 追加したものが見えるようにする。
+            // Make the added todo visible.
             self.view = View::Inbox;
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             cx.notify();
         }
-        // ボタンで追加した後も、続けて入力できるようにする。
+        // Keep typing possible after adding with the button.
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 }
@@ -243,7 +243,7 @@ impl Render for Sumi {
             )
             .child(
                 div()
-                    // タブごとにスクロール位置を分ける。
+                    // Keep a separate scroll position for each tab.
                     .id(self.view.name())
                     .v_flex()
                     .flex_1()
@@ -261,7 +261,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
 
-            // Macは最後のウィンドウを閉じてもアプリが残るため、明示的に終了する。
+            // On macOS the app outlives its last window, so quit explicitly.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

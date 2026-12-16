@@ -1,4 +1,4 @@
-//! GitHubからissueを読み取る。通信は呼び出した側のスレッドを止めるため、裏側で呼ぶ。
+//! Reads issues from GitHub. Requests block the calling thread, so call this in the background.
 
 use std::{collections::HashSet, path::PathBuf, process::Command, time::Duration};
 
@@ -15,7 +15,7 @@ pub struct Issue {
     pub state: State,
     pub closed_at: Option<String>,
     pub labels: Vec<Label>,
-    /// PRのときだけ入る。issueの一覧APIはPRも返す。
+    /// Present only for PRs, which the issue list API also returns.
     pull_request: Option<serde::de::IgnoredAny>,
 }
 
@@ -37,7 +37,7 @@ impl Issue {
     }
 }
 
-/// 対象のリポジトリ。`SUMI_REPO`（`owner/name`）で変えられる。
+/// The target repository. Override it with `SUMI_REPO` (`owner/name`).
 pub fn repo_from_env() -> Result<String, String> {
     match std::env::var("SUMI_REPO") {
         Ok(repo) if !repo.trim().is_empty() => parse_repo(repo.trim()),
@@ -58,12 +58,12 @@ fn parse_repo(repo: &str) -> Result<String, String> {
     }
 }
 
-/// 未完了はすべて、完了は最近更新された100件までを取得する。
+/// Fetches every open issue, and up to 100 of the most recently updated closed ones.
 pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, String> {
     let token = token()?;
     let agent: Agent = Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
-        // リポジトリ名が変わると転送される。同じホストの間だけトークンを送る。
+        // Renamed repositories redirect. Send the token only within the same host.
         .redirect_auth_headers(RedirectAuthHeaders::SameHost)
         .build()
         .into();
@@ -78,14 +78,14 @@ pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, String> {
         }
     }
     let mut closed = fetch_page(&agent, &token, repo, "state=closed&sort=updated", 1)?;
-    // 日時はISO 8601なので、文字列のまま比べられる。
+    // Timestamps are ISO 8601, so they can be compared as strings.
     closed.sort_by(|a, b| b.closed_at.cmp(&a.closed_at));
     issues.extend(closed);
 
     Ok(tidy(issues))
 }
 
-/// PRと、取得中の変更でページをまたいで重複したissueを除く。
+/// Drops PRs, and issues repeated across pages because of changes made while fetching.
 fn tidy(mut issues: Vec<Issue>) -> Vec<Issue> {
     let mut seen = HashSet::new();
     issues.retain(|issue| issue.pull_request.is_none() && seen.insert(issue.number));
@@ -130,7 +130,7 @@ fn describe(error: &ureq::Error, repo: &str) -> String {
     }
 }
 
-/// `GITHUB_TOKEN`、なければ `gh auth token`。エラーにもトークンを含めない。
+/// `GITHUB_TOKEN`, falling back to `gh auth token`. Errors never include the token.
 fn token() -> Result<String, String> {
     if let Some(token) = std::env::var("GITHUB_TOKEN").ok().and_then(non_empty) {
         return Ok(token);
@@ -162,13 +162,13 @@ fn gh_command(gh: PathBuf) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        // 黒いコンソール画面を出さない（CREATE_NO_WINDOW）。
+        // Do not flash a console window (CREATE_NO_WINDOW).
         command.creation_flags(0x0800_0000);
     }
     command
 }
 
-/// Finderから起動するとPATHが通らないため、標準の設置場所も探す。
+/// Apps launched from Finder do not inherit the shell's PATH, so try the standard locations too.
 fn gh_candidates() -> Vec<PathBuf> {
     let mut candidates = vec![PathBuf::from("gh")];
     #[cfg(not(windows))]
