@@ -1,47 +1,55 @@
 # sumi
 
-GitHub issueを裏側に使う、個人用の速いtodoアプリ。名前は「済み」から。
-[GPUI](https://gpui.rs/) と [GPUI Kit](https://github.com/longbridge/gpui-kit) で作っている。
+A fast, personal todo app backed by GitHub issues. The name comes from the Japanese 済み (*sumi*, "done").
+Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
-いまは最小アプリの段階で、追加した内容は保存も送信もされない。
-コンセプトと決定事項は [docs/CONCEPT.md](docs/CONCEPT.md) を参照。
+You can list, add, complete and reopen todos, and move them between Inbox and Open. Every change goes straight to GitHub: adding creates an issue with the `inbox` label, moving to Open removes that label, and completing closes the issue.
+A todo that could not be sent is marked 未送信 (unsent) and kept on disk until you resend it.
+It uses `guan/todos` by default. Set the `SUMI_REPO` environment variable (`owner/name`) to use another repository.
+See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design decisions.
 
-## Macで動かす
+## Running on a Mac
 
-### 1. 準備（初回のみ）
+### 1. Setup (first time only)
 
-1. App StoreからXcodeを入れ、一度起動して追加コンポーネントを入れる
-2. Xcodeを選択する
+1. Install the Command Line Tools (the full Xcode is not required)
 
    ```bash
-   sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+   xcode-select --install
    ```
 
-3. [rustup](https://rustup.rs/) でRustを入れ、ターミナルを開き直す
+2. Install Rust with [rustup](https://rustup.rs/), then reopen the terminal
 
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
 
-4. [GitHub CLI](https://cli.github.com/) を入れてログインする（`gh auth login`）
+3. Install the [GitHub CLI](https://cli.github.com/) and log in (`gh auth login`)
 
-### 2. 取得して実行
+### 2. Clone and run
 
 ```bash
 gh repo clone guan/sumi && cd sumi && cargo run
 ```
 
-初回は依存ライブラリをすべてビルドするため時間がかかる。2回目以降は速い。
+The first build takes a while because it compiles every dependency. Later builds are fast.
 
-### 3. 確認すること
+### 3. What to check
 
-- [ ] 「sumi」というウィンドウが開く
-- [ ] 日本語を変換して入力できる
-- [ ] 変換を確定するEnterでは追加されず、その次のEnterで追加される
-- [ ] 「追加」ボタンでも追加でき、続けて入力できる
-- [ ] ウィンドウを閉じるとアプリが終了する
+- [ ] A window titled "sumi" opens
+- [ ] Issues appear under Inbox / Open / 完了 (done), and the reload button fetches them again
+- [ ] `Esc` moves to the list, `j` / `k` move the selection, `1` / `2` / `3` switch views, and `n` returns to the input
+- [ ] `x` or a click on the circle completes a todo, and reopens it in the 完了 view
+- [ ] `m` moves a todo from Inbox to Open, and back
+- [ ] An added todo appears in the Inbox, and `#dev` becomes a label if the repository has it
+- [ ] With the network off, an added todo is marked 未送信, survives a restart, and can be resent with `Enter` or edited with `e`
+- [ ] The colors follow the system light / dark appearance
+- [ ] Japanese text can be entered through the IME
+- [ ] The Enter that confirms an IME conversion does not add the todo; the next Enter does
+- [ ] You can keep typing right after adding a todo
+- [ ] Closing the window quits the app
 
-## 開発
+## Development
 
 ```bash
 cargo fmt --check
@@ -49,7 +57,13 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-テストは画面のない環境でも動く。
+The tests also run in environments without a display.
 
-Macでのビルド確認は、GitHubのActionsから `check` を手動で実行する。
-privateリポジトリではActionsの利用枠を消費するため、自動では実行しない。
+On a Mac, the `gpui-kit` driver can operate the real window and take screenshots.
+
+```bash
+printf 'wait 5000\nscreenshot /tmp/sumi.png\nquit\n' | GPUI_KIT_DRIVER=stdin cargo run --features gpui-kit/driver
+```
+
+To check the Mac build in CI, run the `check` workflow manually from GitHub Actions.
+It does not run automatically because private repositories consume the Actions quota.
