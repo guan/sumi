@@ -1,0 +1,25 @@
+name: check
+
+# privateリポジトリではActionsの利用枠を消費するため、手動実行のみ。
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - name: 起動して10秒間落ちないことを確認
+        run: |
+          ./target/debug/sumi &
+          pid=$!
+          sleep 10
+          kill "$pid"
