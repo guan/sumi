@@ -8,6 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::storage::write_json;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     /// Written into the issue body, to find out whether the issue was created.
@@ -34,18 +36,13 @@ impl Draft {
     }
 }
 
-/// Each repository has its own file, so a draft is never sent to another one.
-pub fn path(repo: &str) -> Option<PathBuf> {
-    Some(
-        dirs::data_dir()?
-            .join("sumi")
-            .join(repo)
-            .join("drafts.json"),
-    )
+fn path(dir: &Path) -> PathBuf {
+    dir.join("drafts.json")
 }
 
-pub fn load(path: &Path) -> Result<Vec<Draft>, String> {
-    let json = match fs::read(path) {
+pub fn load(dir: &Path) -> Result<Vec<Draft>, String> {
+    let path = path(dir);
+    let json = match fs::read(&path) {
         Ok(json) => json,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err("未送信のtodoを読み込めませんでした".into()),
@@ -53,19 +50,13 @@ pub fn load(path: &Path) -> Result<Vec<Draft>, String> {
     serde_json::from_slice(&json).map_err(|_| {
         // Move it aside, so that the next save does not overwrite what was written.
         let broken = path.with_extension("broken.json");
-        fs::rename(path, &broken).ok();
+        fs::rename(&path, &broken).ok();
         format!("未送信のtodoが壊れていて読めません（{}）", broken.display())
     })
 }
 
-/// Replaces the file in one step, so that a crash leaves either the old or the new one.
-pub fn save(path: &Path, drafts: &[Draft]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(drafts)?)?;
-    fs::rename(temporary, path)
+pub fn save(dir: &Path, drafts: &[Draft]) -> io::Result<()> {
+    write_json(&path(dir), &drafts)
 }
 
 #[cfg(test)]
@@ -75,17 +66,16 @@ mod tests {
     #[test]
     fn drafts_survive_a_restart_and_broken_files_are_kept() {
         let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
-        let path = dir.join("o/r/drafts.json");
-        assert_eq!(load(&path), Ok(Vec::new()));
+        assert_eq!(load(&dir), Ok(Vec::new()));
 
         let drafts = [Draft::new("牛乳を買う".into()), Draft::new("b".into())];
-        save(&path, &drafts).unwrap();
-        save(&path, &drafts[..1]).unwrap();
-        assert_eq!(load(&path).unwrap(), drafts[..1]);
+        save(&dir, &drafts).unwrap();
+        save(&dir, &drafts[..1]).unwrap();
+        assert_eq!(load(&dir).unwrap(), drafts[..1]);
 
-        fs::write(&path, "broken").unwrap();
-        assert!(load(&path).is_err());
-        let kept = fs::read_to_string(path.with_extension("broken.json")).unwrap();
+        fs::write(path(&dir), "broken").unwrap();
+        assert!(load(&dir).is_err());
+        let kept = fs::read_to_string(path(&dir).with_extension("broken.json")).unwrap();
         assert_eq!(kept, "broken");
         fs::remove_dir_all(dir).unwrap();
     }

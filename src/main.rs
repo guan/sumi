@@ -5,6 +5,7 @@ mod drafts;
 mod github;
 mod palette;
 mod pending;
+mod storage;
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
@@ -98,8 +99,8 @@ type Create = Arc<dyn Fn(&Draft) -> Result<Issue, SendError> + Send + Sync>;
 struct Backend {
     fetch: Fetch,
     create: Create,
-    /// Where unsent todos are kept. `None` if there is no place for them.
-    drafts: Option<PathBuf>,
+    /// Where unsent todos and the cached list are kept. `None` if there is no place for them.
+    dir: Option<PathBuf>,
     apply: Apply,
     pending: Pending,
 }
@@ -229,8 +230,10 @@ struct Sumi {
     drafts: Vec<Draft>,
     /// Issues created here that a running reload may not include.
     created: Vec<Issue>,
-    /// `None` until the first successful fetch.
+    /// `None` until the first successful fetch, unless there is a cached list.
     issues: Option<Vec<Issue>>,
+    /// Whether the list is still the one from the last run.
+    cached: bool,
     view: View,
     loading: bool,
     error: Option<SharedString>,
@@ -255,11 +258,12 @@ impl Sumi {
         });
         input.update(cx, |input, cx| input.focus(window, cx));
 
-        let (drafts, startup_error) = match backend.drafts.as_deref().map(drafts::load) {
+        let (drafts, startup_error) = match backend.dir.as_deref().map(drafts::load) {
             Some(Ok(drafts)) => (drafts, None),
             Some(Err(error)) => (Vec::new(), Some(error.into())),
             None => (Vec::new(), None),
         };
+        let issues = backend.dir.as_deref().and_then(storage::load_cache);
         let mut this = Self {
             input,
             list_focus: cx.focus_handle(),
@@ -267,7 +271,8 @@ impl Sumi {
             scroll: Default::default(),
             drafts,
             created: Vec::new(),
-            issues: None,
+            cached: issues.is_some(),
+            issues,
             view: View::Inbox,
             loading: false,
             error: None,
@@ -298,7 +303,12 @@ impl Sumi {
                     Ok(issues) => {
                         this.replace_issues(issues);
                         this.created.clear();
+                        this.cached = false;
                         this.error = None;
+                        this.save_cache();
+                    }
+                    Err(error) if this.cached => {
+                        this.error = Some(format!("{error}。前回の一覧を表示しています").into());
                     }
                     Err(error) => this.error = Some(error.into()),
                 }
@@ -350,6 +360,12 @@ impl Sumi {
         });
         if drafts_changed {
             self.save_drafts();
+        }
+    }
+
+    fn save_cache(&self) {
+        if let (Some(dir), Some(issues)) = (&self.backend.dir, &self.issues) {
+            storage::save_cache(dir, issues);
         }
     }
 
@@ -479,6 +495,7 @@ impl Sumi {
                     this.error =
                         Some(format!("「{title}」を{name}できませんでした。{error}").into());
                 }
+                this.save_cache();
                 this.forget_settled(number);
                 cx.notify();
             })
@@ -494,6 +511,7 @@ impl Sumi {
         };
         change.sealing = false;
         self.edit_issue(number, Edit::State(State::Closed));
+        self.save_cache();
         self.forget_settled(number);
         cx.notify();
     }
@@ -670,6 +688,7 @@ impl Sumi {
             }
         }
         self.save_drafts();
+        self.save_cache();
         if self.issues.is_none() {
             self.reload(cx);
         }
@@ -678,9 +697,9 @@ impl Sumi {
     fn save_drafts(&mut self) {
         let saved = self
             .backend
-            .drafts
+            .dir
             .as_deref()
-            .is_some_and(|path| drafts::save(path, &self.drafts).is_ok());
+            .is_some_and(|dir| drafts::save(dir, &self.drafts).is_ok());
         if !saved && !self.drafts.is_empty() {
             self.error =
                 Some("未送信のtodoを保存できません。送信が終わるまで閉じないでください".into());
@@ -1081,9 +1100,9 @@ fn main() {
                     })?;
                     github::create(&repo, draft)
                 }),
-                drafts: github::repo_from_env()
+                dir: github::repo_from_env()
                     .ok()
-                    .and_then(|repo| drafts::path(&repo)),
+                    .and_then(|repo| storage::dir(&repo)),
                 fetch: Arc::new(|| github::fetch_issues(&github::repo_from_env()?)),
                 apply: Arc::new(|number, edit| {
                     github::edit(&github::repo_from_env()?, number, edit)
@@ -1151,13 +1170,13 @@ mod tests {
         fetch: Fetch,
         apply: Apply,
         create: Create,
-        drafts: Option<PathBuf>,
+        dir: Option<PathBuf>,
         cx: &mut TestAppContext,
     ) -> (Entity<Sumi>, &mut VisualTestContext) {
         let backend = Backend {
             fetch,
             create,
-            drafts,
+            dir,
             apply,
             pending: Pending::default(),
         };
@@ -1440,8 +1459,7 @@ mod tests {
     #[gpui_kit::test]
     fn unsent_todo_survives_a_restart_and_can_be_resent(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
-        let path = dir.join("drafts.json");
-        drafts::save(&path, &[Draft::new("a".into())]).unwrap();
+        drafts::save(&dir, &[Draft::new("a".into())]).unwrap();
         let calls = AtomicUsize::new(0);
         let create: Create = Arc::new(move |draft| match calls.fetch_add(1, Ordering::SeqCst) {
             0 => Err(not_sent()),
@@ -1451,7 +1469,7 @@ mod tests {
             Arc::new(|| Ok(Vec::new())),
             Arc::new(|_, _| Ok(())),
             create,
-            Some(path.clone()),
+            Some(dir.clone()),
             cx,
         );
         cx.run_until_parked();
@@ -1460,10 +1478,10 @@ mod tests {
         sumi.read_with(cx, |sumi, _| assert_eq!(sumi.drafts.len(), 1));
         cx.simulate_keystrokes("escape enter");
         cx.run_until_parked();
-        assert_eq!(drafts::load(&path).unwrap().len(), 1);
+        assert_eq!(drafts::load(&dir).unwrap().len(), 1);
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(drafts::load(&path), Ok(Vec::new()));
+        assert_eq!(drafts::load(&dir), Ok(Vec::new()));
         sumi.read_with(cx, |sumi, _| assert_eq!(numbers(sumi, View::Inbox), [9]));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1572,5 +1590,69 @@ mod tests {
             let issue = sumi.issues_in(View::Done).next().unwrap();
             assert!(!issue.has_label(INBOX_LABEL));
         });
+    }
+
+    #[gpui_kit::test]
+    fn cached_list_shows_before_github_answers_and_when_it_fails(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
+        storage::save_cache(&dir, &issues());
+        let create: Create = Arc::new(|_| Err(not_sent()));
+        let (sumi, cx) = open_full(
+            Arc::new(|| Err("失敗".into())),
+            Arc::new(|_, _| Ok(())),
+            create,
+            Some(dir.clone()),
+            cx,
+        );
+        sumi.update(cx, |sumi, _| assert_eq!(numbers(sumi, View::Inbox), [3]));
+
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Inbox), [3]);
+            let error = sumi.error.as_ref().unwrap();
+            assert!(error.contains("失敗") && error.contains("前回の一覧"));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn cache_follows_fetches_and_confirmed_edits(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
+        let calls = AtomicUsize::new(0);
+        let (_, cx) = open_full(
+            Arc::new(|| Ok(issues())),
+            Arc::new(move |_, _| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("失敗".into()),
+                _ => Ok(()),
+            }),
+            Arc::new(|draft| Ok(issue_from(9, draft))),
+            Some(dir.clone()),
+            cx,
+        );
+        cx.run_until_parked();
+        let cached = || storage::load_cache(&dir).unwrap();
+        let find = |number| cached().into_iter().find(|i| i.number == number).unwrap();
+        assert_eq!(cached().len(), 3);
+
+        cx.simulate_keystrokes("escape m");
+        cx.run_until_parked();
+        assert!(find(3).has_label(INBOX_LABEL));
+        cx.simulate_keystrokes("m");
+        cx.run_until_parked();
+        assert!(!find(3).has_label(INBOX_LABEL));
+
+        cx.simulate_keystrokes("2 x");
+        cx.run_until_parked();
+        cx.executor().advance_clock(SEAL_TIME);
+        cx.run_until_parked();
+        // The todo that was already selected there stays selected.
+        assert_eq!(find(2).state, State::Closed);
+
+        cx.simulate_keystrokes("n");
+        cx.simulate_input("new");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(find(9).title, "new");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
