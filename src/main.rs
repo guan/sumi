@@ -1,8 +1,10 @@
 // gpui-kit macros refer to `gpui::`, so provide an alias.
 extern crate gpui_kit as gpui;
 
+mod auth;
 mod drafts;
 mod github;
+mod guide;
 mod palette;
 mod pending;
 mod storage;
@@ -10,7 +12,7 @@ mod storage;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use drafts::Draft;
-use github::{Edit, EditError, Issue, SendError, State};
+use github::{Edit, EditError, Issue, LoadError, SendError, State};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _, Theme,
     button::{Button, ButtonVariants as _},
@@ -20,9 +22,10 @@ use gpui_kit::{
     Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity, FocusHandle,
     Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
     Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    Subscription, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     prelude::FluentBuilder as _, px, size,
 };
+use guide::{Back, GUIDE_CONTEXT, Guide, Login, Proceed};
 use palette::Palette;
 use pending::Pending;
 use uuid::Uuid;
@@ -73,6 +76,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("1", ShowInbox, list),
         KeyBinding::new("2", ShowOpen, list),
         KeyBinding::new("3", ShowDone, list),
+        KeyBinding::new("enter", Proceed, Some(GUIDE_CONTEXT)),
+        KeyBinding::new("escape", Back, Some(GUIDE_CONTEXT)),
         KeyBinding::new("escape", CancelEdit, Some("EditTitle > Input")),
         KeyBinding::new("escape", FocusList, input),
         KeyBinding::new("down", FocusList, input),
@@ -96,7 +101,7 @@ const SEAL_TIME: Duration = Duration::from_millis(650);
 /// How long quitting may wait for changes that are still being sent.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-type Fetch = Arc<dyn Fn() -> Result<Vec<Issue>, String> + Send + Sync>;
+type Fetch = Arc<dyn Fn() -> Result<Vec<Issue>, LoadError> + Send + Sync>;
 type Apply = Arc<dyn Fn(u64, &Edit) -> Result<(), EditError> + Send + Sync>;
 type Create = Arc<dyn Fn(&Draft) -> Result<Issue, SendError> + Send + Sync>;
 
@@ -109,6 +114,7 @@ struct Backend {
     /// Where unsent todos and the cached list are kept. `None` if there is no place for them.
     dir: Option<PathBuf>,
     apply: Apply,
+    login: Login,
     pending: Pending,
 }
 
@@ -264,7 +270,15 @@ struct Sumi {
     startup_error: Option<SharedString>,
     backend: Backend,
     changes: HashMap<u64, Change>,
-    _subscriptions: [Subscription; 3],
+    /// Covers the list until it can be read.
+    guide: Option<Guide>,
+    /// What keeps the list from being read. Set even while a cached list is shown.
+    blocked: Option<Guide>,
+    guide_focus: FocusHandle,
+    /// The guide was on screen, so the keyboard has to go back to the input.
+    guided: bool,
+    login_task: Option<Task<()>>,
+    _subscriptions: [Subscription; 4],
 }
 
 impl Sumi {
@@ -284,6 +298,11 @@ impl Sumi {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.commit_title(window, cx);
                 window.focus(&this.list_focus, cx);
+            }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_again(cx);
             }
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -311,7 +330,12 @@ impl Sumi {
             startup_error,
             backend,
             changes: HashMap::new(),
-            _subscriptions: [appearance, enter, title_enter],
+            guide: None,
+            blocked: None,
+            guide_focus: cx.focus_handle(),
+            guided: false,
+            login_task: None,
+            _subscriptions: [appearance, enter, title_enter, activation],
         };
         this.reload(cx);
         this
@@ -331,18 +355,52 @@ impl Sumi {
             let result = result.await;
             this.update(cx, |this, cx| {
                 this.loading = false;
-                match result {
+                let failed = match result {
                     Ok(issues) => {
+                        this.guide = None;
+                        this.blocked = None;
                         this.error = None;
                         this.replace_issues(issues, cx);
                         this.created.clear();
                         this.cached = false;
                         this.save_cache();
+                        None
                     }
-                    Err(error) if this.cached => {
-                        this.error = Some(format!("{error}。前回の一覧を表示しています").into());
+                    Err(LoadError::SignedOut { refused }) => {
+                        this.block(Guide::Start);
+                        Some(if refused {
+                            "GitHubへのログインが無効になりました".to_string()
+                        } else if this.guide.is_some() {
+                            // The guide says so itself.
+                            String::new()
+                        } else {
+                            "GitHubにログインしていません".to_string()
+                        })
                     }
-                    Err(error) => this.error = Some(error.into()),
+                    Err(LoadError::NoAccess(source)) => {
+                        this.block(Guide::NoAccess(source));
+                        Some(if this.guide.is_some() {
+                            String::new()
+                        } else {
+                            "リポジトリが見つからないか、権限がありません".to_string()
+                        })
+                    }
+                    Err(LoadError::Failed(error)) => {
+                        // Logged in, so the list can show what went wrong.
+                        if this.guide == Some(Guide::Checking) {
+                            this.guide = None;
+                        }
+                        this.blocked = None;
+                        Some(error)
+                    }
+                };
+                if let Some(mut error) = failed
+                    && !matches!(this.guide, Some(Guide::Starting | Guide::Waiting(_)))
+                {
+                    if this.cached && this.guide.is_none() {
+                        error.push_str("。前回の一覧を表示しています");
+                    }
+                    this.error = (!error.is_empty()).then(|| error.into());
                 }
                 // Later reloads start after these changes reached GitHub.
                 this.changes
@@ -1157,11 +1215,21 @@ impl Sumi {
 
 impl Render for Sumi {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::new(cx.theme().is_dark());
+        if let Some(guide) = self.guide.clone() {
+            if !self.guide_focus.contains_focused(window, cx) {
+                window.focus(&self.guide_focus, cx);
+            }
+            self.guided = true;
+            return self.render_guide(&guide, colors, cx).into_any_element();
+        }
+        if std::mem::take(&mut self.guided) {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+        }
         // The title input is gone once editing ends, so it must not keep the keyboard.
         if self.editing.is_none() && self.title_input.focus_handle(cx).is_focused(window) {
             window.focus(&self.list_focus, cx);
         }
-        let colors = Palette::new(cx.theme().is_dark());
         let rows = self.rows(self.view);
         let placeholder = rows.is_empty().then(|| {
             let text = match (&self.issues, self.loading) {
@@ -1254,6 +1322,19 @@ impl Render for Sumi {
                             .child(error.clone())
                     }),
             )
+            .children(self.blocked.as_ref().map(|guide| {
+                let label = match guide {
+                    Guide::NoAccess(_) => "直し方を見る",
+                    _ => "ログインする",
+                };
+                div().px(px(20.)).pb_2().flex().child(
+                    Button::new("show-guide")
+                        .outline()
+                        .small()
+                        .label(label)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_blocked(cx))),
+                )
+            }))
             .child(
                 div()
                     .id(self.view.name())
@@ -1305,6 +1386,7 @@ impl Render for Sumi {
                             .map(|(keys, label)| render_hint(keys, label, colors)),
                     ),
             )
+            .into_any_element()
     }
 }
 
@@ -1348,6 +1430,7 @@ fn main() {
                     let repo = github::repo_from_env()?;
                     github::edit(&repo, number, edit)
                 }),
+                login: Login::github(),
                 pending: Pending::default(),
             };
             // GPUI gives quit handlers only 200 ms, so block here until changes are sent.
@@ -1373,6 +1456,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    use auth::{Poll, Source};
     use gpui_kit::{TestAppContext, VisualTestContext, component::Root};
 
     fn open(cx: &mut TestAppContext) -> (Entity<Sumi>, &mut VisualTestContext) {
@@ -1390,6 +1474,15 @@ mod tests {
     ) -> (Entity<Sumi>, &mut VisualTestContext) {
         let create: Create = Arc::new(|_| Err(not_sent()));
         open_full(fetch, apply, create, None, cx)
+    }
+
+    fn no_login() -> Login {
+        Login {
+            available: false,
+            begin: Arc::new(|| Err("失敗".into())),
+            poll: Arc::new(|_| Poll::Pending),
+            forget: Arc::new(|| {}),
+        }
     }
 
     fn not_sent() -> SendError {
@@ -1420,6 +1513,7 @@ mod tests {
             repo: Some("o/r".into()),
             dir,
             apply,
+            login: no_login(),
             pending: Pending::default(),
         };
         cx.update(|cx| {
@@ -1494,7 +1588,7 @@ mod tests {
     fn failed_reload_keeps_list_and_next_success_clears_error(cx: &mut TestAppContext) {
         let calls = AtomicUsize::new(0);
         let fetch: Fetch = Arc::new(move || match calls.fetch_add(1, Ordering::SeqCst) {
-            1 => Err("失敗".into()),
+            1 => Err(LoadError::Failed("失敗".into())),
             _ => Ok(issues()),
         });
         let (sumi, cx) = open_with(fetch, cx);
@@ -1840,7 +1934,7 @@ mod tests {
         storage::save_cache(&dir, &issues());
         let create: Create = Arc::new(|_| Err(not_sent()));
         let (sumi, cx) = open_full(
-            Arc::new(|| Err("失敗".into())),
+            Arc::new(|| Err(LoadError::Failed("失敗".into()))),
             Arc::new(|_, _| Ok(())),
             create,
             Some(dir.clone()),
@@ -2005,5 +2099,144 @@ mod tests {
             cx.opened_url().as_deref(),
             Some("https://github.com/o/r/issues/3")
         );
+    }
+
+    /// Signed out until `access` says otherwise.
+    fn open_signed_out(
+        login: Login,
+        access: Arc<Mutex<Result<(), LoadError>>>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Sumi>, &mut VisualTestContext) {
+        let fetch: Fetch = Arc::new(move || match &*access.lock().unwrap() {
+            Ok(()) => Ok(issues()),
+            Err(LoadError::NoAccess(source)) => Err(LoadError::NoAccess(*source)),
+            Err(_) => Err(LoadError::SignedOut { refused: false }),
+        });
+        let (sumi, cx) = open_with(fetch, cx);
+        sumi.update(cx, |sumi, _| sumi.backend.login = login);
+        cx.run_until_parked();
+        (sumi, cx)
+    }
+
+    fn signed_out() -> Arc<Mutex<Result<(), LoadError>>> {
+        Arc::new(Mutex::new(Err(LoadError::SignedOut { refused: false })))
+    }
+
+    #[gpui_kit::test]
+    fn browser_login_leads_to_the_list(cx: &mut TestAppContext) {
+        let access = signed_out();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (granted, count) = (access.clone(), polls.clone());
+        let login = Login {
+            available: true,
+            begin: Arc::new(|| {
+                let json = r#"{"device_code": "d", "user_code": "AB-CD", "interval": 5}"#;
+                Ok(serde_json::from_str(json).unwrap())
+            }),
+            poll: Arc::new(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Poll::SlowDown(10),
+                _ => {
+                    *granted.lock().unwrap() = Err(LoadError::NoAccess(Source::Browser));
+                    Poll::Done
+                }
+            }),
+            forget: Arc::new(|| {}),
+        };
+        let (sumi, cx) = open_signed_out(login, access.clone(), cx);
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, Some(Guide::Start)));
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, Some(Guide::Waiting("AB-CD".into())));
+        });
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("AB-CD"));
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/login/device")
+        );
+
+        // The second poll waits for the longer interval.
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.executor().advance_clock(Duration::from_secs(5));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, Some(Guide::NoAccess(Source::Browser)));
+        });
+
+        // Coming back after giving access is enough.
+        *access.lock().unwrap() = Ok(());
+        sumi.update(cx, |sumi, cx| sumi.check_again(cx));
+        cx.run_until_parked();
+        cx.simulate_input("a");
+        sumi.read_with(cx, |sumi, cx| {
+            assert_eq!(sumi.guide, None);
+            assert_eq!(numbers(sumi, View::Inbox), [3]);
+            assert_eq!(sumi.input.read(cx).value(), "a");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn escape_stops_the_browser_login(cx: &mut TestAppContext) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let login = Login {
+            available: true,
+            begin: Arc::new(|| {
+                let json = r#"{"device_code": "d", "user_code": "AB-CD", "interval": 5}"#;
+                Ok(serde_json::from_str(json).unwrap())
+            }),
+            poll: Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Poll::Pending
+            }),
+            forget: Arc::new(|| {}),
+        };
+        let (sumi, cx) = open_signed_out(login, signed_out(), cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.executor().advance_clock(Duration::from_secs(60));
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, Some(Guide::Start)));
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn gh_login_is_noticed_without_a_browser_login(cx: &mut TestAppContext) {
+        let access = signed_out();
+        let (sumi, cx) = open_signed_out(no_login(), access.clone(), cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, Some(Guide::Start));
+            assert!(sumi.error.is_none());
+        });
+
+        *access.lock().unwrap() = Ok(());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
+    }
+
+    #[gpui_kit::test]
+    fn guide_does_not_cover_a_list_uninvited(cx: &mut TestAppContext) {
+        let access = Arc::new(Mutex::new(Ok(())));
+        let (sumi, cx) = open_signed_out(no_login(), access.clone(), cx);
+        *access.lock().unwrap() = Err(LoadError::SignedOut { refused: false });
+        sumi.update(cx, |sumi, cx| sumi.reload(cx));
+        cx.run_until_parked();
+        sumi.update(cx, |sumi, cx| {
+            assert_eq!(sumi.guide, None);
+            assert_eq!(numbers(sumi, View::Inbox), [3]);
+            assert!(sumi.error.is_some());
+            sumi.show_blocked(cx);
+            assert_eq!(sumi.guide, Some(Guide::Start));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
     }
 }

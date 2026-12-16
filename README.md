@@ -25,7 +25,7 @@ See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design 
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
 
-3. Install the [GitHub CLI](https://cli.github.com/) and log in (`gh auth login`)
+3. Start the app and follow the guide to log in. A login with the [GitHub CLI](https://cli.github.com/) (`gh auth login`) is picked up automatically
 
 ### 2. Clone and run
 
@@ -43,6 +43,7 @@ The first build takes a while because it compiles every dependency. Later builds
 - [ ] `Esc` moves to the list, `j` / `k` move the selection, `1` / `2` / `3` switch views, and `n` returns to the input
 - [ ] `x` or a click on the circle completes a todo, and reopens it in the 完了 view
 - [ ] `m` moves a todo from Inbox to Open, and back
+- [ ] Without a login, the guide appears, and the list follows after logging in with the browser or `gh auth login`
 - [ ] `e` edits the title in place (`Enter` saves, `Esc` cancels), including through the IME, and `o` opens the issue in the browser
 - [ ] An added todo appears in the Inbox, and `#dev` becomes a label if the repository has it
 - [ ] With the network off, an added todo is marked 未送信, survives a restart, and can be resent with `Enter` or edited with `e`
@@ -51,6 +52,19 @@ The first build takes a while because it compiles every dependency. Later builds
 - [ ] The Enter that confirms an IME conversion does not add the todo; the next Enter does
 - [ ] You can keep typing right after adding a todo
 - [ ] Closing the window quits the app
+
+## Logging in
+
+The app uses the first of these that it finds:
+
+1. The `GITHUB_TOKEN` environment variable
+2. A login with the browser, kept in the OS keychain
+3. The GitHub CLI (`gh auth token`)
+
+Logging in with the browser uses the `sumi-todo` GitHub App, which can only read and write issues in the repositories it is installed on. The app is private to its owner. To use your own:
+
+1. Open the [prefilled registration form](https://github.com/settings/apps/new?name=my-sumi&url=https://github.com/guan/sumi&public=false&webhook_active=false&issues=write), check **Enable Device Flow**, and create the app. No client secret is needed
+2. Put the client ID and the app's name in its URL (`github.com/apps/<name>`) in `CLIENT_ID` and `APP_SLUG` in `src/auth.rs`. Neither is secret
 
 ## Development
 
