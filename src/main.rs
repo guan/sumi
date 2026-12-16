@@ -1,13 +1,15 @@
 // gpui-kit macros refer to `gpui::`, so provide an alias.
 extern crate gpui_kit as gpui;
 
+mod drafts;
 mod github;
 mod palette;
 mod pending;
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
-use github::{Issue, State};
+use drafts::Draft;
+use github::{Issue, SendError, State};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _, Theme,
     button::{Button, ButtonVariants as _},
@@ -22,6 +24,7 @@ use gpui_kit::{
 };
 use palette::Palette;
 use pending::Pending;
+use uuid::Uuid;
 
 /// Label for todos that have not been triaged yet.
 const INBOX_LABEL: &str = "inbox";
@@ -34,6 +37,8 @@ gpui_kit::actions!(
     sumi,
     [
         ToggleDone,
+        Resend,
+        Rewrite,
         SelectNext,
         SelectPrevious,
         FocusInput,
@@ -55,6 +60,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("k", SelectPrevious, list),
         KeyBinding::new("up", SelectPrevious, list),
         KeyBinding::new("x", ToggleDone, list),
+        KeyBinding::new("enter", Resend, list),
+        KeyBinding::new("e", Rewrite, list),
         KeyBinding::new("n", FocusInput, list),
         KeyBinding::new("1", ShowInbox, list),
         KeyBinding::new("2", ShowOpen, list),
@@ -83,10 +90,14 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Fetch = Arc<dyn Fn() -> Result<Vec<Issue>, String> + Send + Sync>;
 type SetState = Arc<dyn Fn(u64, State) -> Result<(), String> + Send + Sync>;
+type Create = Arc<dyn Fn(&Draft) -> Result<Issue, SendError> + Send + Sync>;
 
 #[derive(Clone)]
 struct Backend {
     fetch: Fetch,
+    create: Create,
+    /// Where unsent todos are kept. `None` if there is no place for them.
+    drafts: Option<PathBuf>,
     set_state: SetState,
     pending: Pending,
 }
@@ -128,7 +139,9 @@ impl View {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mark {
-    Unsent,
+    Draft {
+        sending: bool,
+    },
     Todo {
         priority: bool,
     },
@@ -142,6 +155,7 @@ enum Mark {
 struct Row {
     /// `None` for todos that exist only in this app.
     number: Option<u64>,
+    draft: Option<Uuid>,
     title: SharedString,
     labels: SharedString,
     priority: bool,
@@ -160,6 +174,7 @@ impl Row {
         let priority = issue.has_label(PRIORITY_LABEL);
         Self {
             number: Some(issue.number),
+            draft: None,
             title: issue.title.clone().into(),
             labels: labels.join("  ").into(),
             priority: priority && issue.state == State::Open,
@@ -195,13 +210,17 @@ struct Sumi {
     /// Selection and scroll position are kept per view.
     selected: [usize; 3],
     scroll: [ScrollHandle; 3],
-    /// Added todos. Sending is not implemented yet, so they live only in memory.
-    unsent: Vec<SharedString>,
+    /// Added todos that have not reached GitHub yet, newest first.
+    drafts: Vec<Draft>,
+    /// Issues created here that a running reload may not include.
+    created: Vec<Issue>,
     /// `None` until the first successful fetch.
     issues: Option<Vec<Issue>>,
     view: View,
     loading: bool,
     error: Option<SharedString>,
+    /// A problem found at startup. Unlike `error`, it stays until the app is closed.
+    startup_error: Option<SharedString>,
     backend: Backend,
     changes: HashMap<u64, Change>,
     _subscriptions: [Subscription; 2],
@@ -221,16 +240,23 @@ impl Sumi {
         });
         input.update(cx, |input, cx| input.focus(window, cx));
 
+        let (drafts, startup_error) = match backend.drafts.as_deref().map(drafts::load) {
+            Some(Ok(drafts)) => (drafts, None),
+            Some(Err(error)) => (Vec::new(), Some(error.into())),
+            None => (Vec::new(), None),
+        };
         let mut this = Self {
             input,
             list_focus: cx.focus_handle(),
             selected: [0; 3],
             scroll: Default::default(),
-            unsent: Vec::new(),
+            drafts,
+            created: Vec::new(),
             issues: None,
             view: View::Inbox,
             loading: false,
             error: None,
+            startup_error,
             backend,
             changes: HashMap::new(),
             _subscriptions: [appearance, enter],
@@ -256,6 +282,7 @@ impl Sumi {
                 match result {
                     Ok(issues) => {
                         this.replace_issues(issues);
+                        this.created.clear();
                         this.error = None;
                     }
                     Err(error) => this.error = Some(error.into()),
@@ -272,6 +299,22 @@ impl Sumi {
 
     /// Uses the fetched list, except for changes made here while it was being fetched.
     fn replace_issues(&mut self, mut issues: Vec<Issue>) {
+        for issue in &self.created {
+            if !issues.iter().any(|other| other.number == issue.number) {
+                issues.insert(0, issue.clone());
+            }
+        }
+        // Sent after all, even though the response never arrived.
+        let arrived = |draft: &Draft| {
+            !draft.sending && draft.maybe_sent && issues.iter().any(|issue| issue.is_from(draft))
+        };
+        let remaining: Vec<_> = self
+            .drafts
+            .iter()
+            .filter(|d| !arrived(d))
+            .cloned()
+            .collect();
+        let drafts_changed = remaining.len() != self.drafts.len();
         for (&number, change) in &self.changes {
             let current = self.issues.iter().flatten();
             if !issues.iter().any(|issue| issue.number == number) {
@@ -281,7 +324,13 @@ impl Sumi {
                 move_to_state(&mut issues, number, change.state);
             }
         }
-        self.keeping_selection(|this| this.issues = Some(issues));
+        self.keeping_selection(|this| {
+            this.drafts = remaining;
+            this.issues = Some(issues);
+        });
+        if drafts_changed {
+            self.save_drafts();
+        }
     }
 
     /// Keeps the same issues selected even when their positions change.
@@ -289,14 +338,14 @@ impl Sumi {
         let selected = View::ALL.map(|view| {
             self.rows(view)
                 .get(self.selected[view as usize])
-                .and_then(|row| row.number)
+                .map(|row| (row.number, row.draft))
         });
         change(self);
         for view in View::ALL {
             let rows = self.rows(view);
             let index = &mut self.selected[view as usize];
             *index = selected[view as usize]
-                .and_then(|number| rows.iter().position(|row| row.number == Some(number)))
+                .and_then(|key| rows.iter().position(|row| (row.number, row.draft) == key))
                 .unwrap_or(*index)
                 .min(rows.len().saturating_sub(1));
         }
@@ -425,14 +474,17 @@ impl Sumi {
         // Stable, so the order from GitHub is kept within each group.
         rows.sort_by_key(|row| !row.priority);
         if view == View::Inbox {
-            let unsent = self.unsent.iter().map(|title| Row {
+            let drafts = self.drafts.iter().map(|draft| Row {
                 number: None,
-                title: title.clone(),
+                draft: Some(draft.id),
+                title: draft.text.clone().into(),
                 labels: SharedString::default(),
                 priority: false,
-                mark: Mark::Unsent,
+                mark: Mark::Draft {
+                    sending: draft.sending,
+                },
             });
-            rows.splice(0..0, unsent);
+            rows.splice(0..0, drafts);
         }
         rows
     }
@@ -485,16 +537,142 @@ impl Sumi {
     }
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.input.read(cx).value().trim().to_string();
-        if !title.is_empty() {
-            self.unsent.insert(0, title.into());
-            // Make the added todo visible.
-            self.view = View::Inbox;
-            self.select(0, cx);
-            self.input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            cx.notify();
+        let text = self.input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
         }
+        let draft = Draft::new(text);
+        let id = draft.id;
+        self.drafts.insert(0, draft);
+        // Make the added todo visible.
+        self.view = View::Inbox;
+        self.select(0, cx);
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.send(id, cx);
+    }
+
+    fn send(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.iter_mut().find(|d| d.id == id && !d.sending) else {
+            return;
+        };
+        let request = draft.clone();
+        draft.sending = true;
+        // Saved before sending, in case the app dies before the result is known.
+        draft.maybe_sent = true;
+        self.error = None;
+        self.save_drafts();
+        cx.notify();
+
+        let create = self.backend.create.clone();
+        let guard = self.backend.pending.start();
+        let result = cx.background_executor().spawn(async move {
+            let _guard = guard;
+            create(&request)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(issue) => this.finish_sending(id, issue, cx),
+                    Err(error) => {
+                        if let Some(draft) = this.drafts.iter_mut().find(|d| d.id == id) {
+                            draft.sending = false;
+                            draft.maybe_sent = error.maybe_sent;
+                            this.error = Some(
+                                format!(
+                                    "「{}」を送信できませんでした。{}",
+                                    draft.text, error.message
+                                )
+                                .into(),
+                            );
+                        }
+                        this.save_drafts();
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Replaces the draft with the issue created from it.
+    fn finish_sending(&mut self, id: Uuid, issue: Issue, cx: &mut Context<Self>) {
+        let number = issue.number;
+        let inbox = View::Inbox as usize;
+        let was_selected = self
+            .rows(View::Inbox)
+            .get(self.selected[inbox])
+            .is_some_and(|row| row.draft == Some(id));
+        self.keeping_selection(|this| {
+            this.drafts.retain(|draft| draft.id != id);
+            if this.loading || this.issues.is_none() {
+                this.created.push(issue.clone());
+            }
+            if let Some(issues) = &mut this.issues
+                && !issues.iter().any(|other| other.number == number)
+            {
+                issues.insert(0, issue);
+            }
+        });
+        if was_selected {
+            let rows = self.rows(View::Inbox);
+            if let Some(index) = rows.iter().position(|row| row.number == Some(number)) {
+                self.selected[inbox] = index;
+            }
+        }
+        self.save_drafts();
+        if self.issues.is_none() {
+            self.reload(cx);
+        }
+    }
+
+    fn save_drafts(&mut self) {
+        let saved = self
+            .backend
+            .drafts
+            .as_deref()
+            .is_some_and(|path| drafts::save(path, &self.drafts).is_ok());
+        if !saved && !self.drafts.is_empty() {
+            self.error =
+                Some("未送信のtodoを保存できません。送信が終わるまで閉じないでください".into());
+        }
+    }
+
+    fn selected_draft(&self) -> Option<&Draft> {
+        let rows = self.rows(self.view);
+        let id = rows.get(self.selected[self.view as usize])?.draft?;
+        self.drafts.iter().find(|draft| draft.id == id)
+    }
+
+    fn resend_selected(&mut self, _: &Resend, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_draft().map(|draft| draft.id) {
+            self.send(id, cx);
+        }
+    }
+
+    /// Moves an unsent todo back into the input, to change it or to drop it.
+    fn rewrite_selected(&mut self, _: &Rewrite, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.selected_draft().filter(|draft| !draft.sending) else {
+            return;
+        };
+        let (id, text) = (draft.id, draft.text.clone());
+        if draft.maybe_sent {
+            self.error =
+                Some("GitHubに届いている可能性があります。先に再送で確かめてください".into());
+        } else if !self.input.read(cx).value().is_empty() {
+            self.error = Some("入力欄に書きかけがあるため戻せません".into());
+        } else {
+            self.keeping_selection(|this| this.drafts.retain(|draft| draft.id != id));
+            self.error = None;
+            self.save_drafts();
+            self.input.update(cx, |input, cx| {
+                input.set_value(text, window, cx);
+                input.focus(window, cx);
+            });
+        }
+        cx.notify();
     }
 }
 
@@ -507,7 +685,7 @@ fn render_mark(mark: Mark, colors: Palette) -> impl IntoElement {
         .size(px(18.))
         .mt(px(1.));
     match mark {
-        Mark::Unsent => shape
+        Mark::Draft { .. } => shape
             .rounded_full()
             .border_1()
             .border_dashed()
@@ -589,6 +767,9 @@ impl Sumi {
         let done = matches!(row.mark, Mark::Done | Mark::Sealed);
         let sealed = row.mark == Mark::Sealed;
         let number = row.number;
+        let unsent = row
+            .draft
+            .filter(|_| row.mark == Mark::Draft { sending: false });
         div()
             .id(("row", index))
             .flex()
@@ -635,13 +816,22 @@ impl Sumi {
                     .text_color(colors.muted)
                     .child(row.labels),
             )
-            .when(row.mark == Mark::Unsent, |row| {
+            .when_some(unsent, |row, id| {
                 row.child(
                     div()
+                        .id("resend")
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.list_focus, cx);
+                            this.select(index, cx);
+                            this.send(id, cx);
+                        }))
                         .flex_none()
                         .text_size(px(12.))
                         .text_color(colors.vermilion)
-                        .child("未送信"),
+                        .child("未送信 · 再送"),
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -668,6 +858,7 @@ impl Render for Sumi {
             .list_focus
             .is_focused(window)
             .then_some(self.selected[self.view as usize]);
+        let on_draft = selected.is_some() && self.selected_draft().is_some();
         let mut after_priority = false;
         let mut elements = Vec::with_capacity(rows.len());
         for (index, row) in rows.into_iter().enumerate() {
@@ -732,14 +923,19 @@ impl Render for Sumi {
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
             )
-            .children(self.error.clone().map(|error| {
-                div()
-                    .px(px(20.))
-                    .pb_2()
-                    .text_size(px(13.))
-                    .text_color(colors.vermilion)
-                    .child(error)
-            }))
+            .children(
+                [&self.startup_error, &self.error]
+                    .into_iter()
+                    .flatten()
+                    .map(|error| {
+                        div()
+                            .px(px(20.))
+                            .pb_2()
+                            .text_size(px(13.))
+                            .text_color(colors.vermilion)
+                            .child(error.clone())
+                    }),
+            )
             .child(
                 div()
                     .id(self.view.name())
@@ -748,6 +944,8 @@ impl Render for Sumi {
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::select_previous))
                     .on_action(cx.listener(Self::toggle_selected))
+                    .on_action(cx.listener(Self::resend_selected))
+                    .on_action(cx.listener(Self::rewrite_selected))
                     .on_action(cx.listener(Self::focus_input))
                     .on_action(cx.listener(|this, _: &ShowInbox, window, cx| {
                         this.show(View::Inbox, window, cx)
@@ -779,15 +977,17 @@ impl Render for Sumi {
                     .text_size(px(12.))
                     .text_color(colors.muted)
                     .child(render_hint("j k", "移動", colors))
-                    .child(render_hint(
-                        "x",
-                        if self.view == View::Done {
-                            "再開"
+                    .map(|hints| {
+                        if on_draft {
+                            hints
+                                .child(render_hint("enter", "再送", colors))
+                                .child(render_hint("e", "書き直す", colors))
+                        } else if self.view == View::Done {
+                            hints.child(render_hint("x", "再開", colors))
                         } else {
-                            "完了"
-                        },
-                        colors,
-                    ))
+                            hints.child(render_hint("x", "完了", colors))
+                        }
+                    })
                     .child(render_hint("n", "書く", colors))
                     .child(render_hint("esc", "一覧へ", colors))
                     .child(render_hint("1 2 3", "切替", colors)),
@@ -819,6 +1019,16 @@ fn main() {
                 ..Default::default()
             };
             let backend = Backend {
+                create: Arc::new(|draft| {
+                    let repo = github::repo_from_env().map_err(|message| SendError {
+                        message,
+                        maybe_sent: draft.maybe_sent,
+                    })?;
+                    github::create(&repo, draft)
+                }),
+                drafts: github::repo_from_env()
+                    .ok()
+                    .and_then(|repo| drafts::path(&repo)),
                 fetch: Arc::new(|| github::fetch_issues(&github::repo_from_env()?)),
                 set_state: Arc::new(|number, state| {
                     github::set_state(&github::repo_from_env()?, number, state)
@@ -863,8 +1073,36 @@ mod tests {
         set_state: SetState,
         cx: &mut TestAppContext,
     ) -> (Entity<Sumi>, &mut VisualTestContext) {
+        let create: Create = Arc::new(|_| Err(not_sent()));
+        open_full(fetch, set_state, create, None, cx)
+    }
+
+    fn not_sent() -> SendError {
+        SendError {
+            message: "失敗".into(),
+            maybe_sent: false,
+        }
+    }
+
+    fn issue_from(number: u64, draft: &Draft) -> Issue {
+        serde_json::from_value(serde_json::json!({
+            "number": number, "title": draft.text, "state": "open",
+            "labels": [{"name": "inbox"}], "body": draft.marker()
+        }))
+        .unwrap()
+    }
+
+    fn open_full(
+        fetch: Fetch,
+        set_state: SetState,
+        create: Create,
+        drafts: Option<PathBuf>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Sumi>, &mut VisualTestContext) {
         let backend = Backend {
             fetch,
+            create,
+            drafts,
             set_state,
             pending: Pending::default(),
         };
@@ -891,7 +1129,8 @@ mod tests {
         cx.simulate_keystrokes("enter");
 
         sumi.read_with(cx, |sumi, cx| {
-            assert_eq!(sumi.unsent, ["second", "牛乳を買う"]);
+            let texts: Vec<_> = sumi.drafts.iter().map(|d| d.text.as_str()).collect();
+            assert_eq!(texts, ["second", "牛乳を買う"]);
             assert_eq!(sumi.input.read(cx).value(), "");
         });
     }
@@ -903,7 +1142,7 @@ mod tests {
         cx.simulate_input("  ");
         cx.simulate_keystrokes("enter");
 
-        sumi.read_with(cx, |sumi, _| assert!(sumi.unsent.is_empty()));
+        sumi.read_with(cx, |sumi, _| assert!(sumi.drafts.is_empty()));
     }
 
     fn issues() -> Vec<Issue> {
@@ -1116,6 +1355,97 @@ mod tests {
             sumi.replace_issues(priority_issues());
             assert_eq!(numbers(sumi, View::Open), [1, 2]);
             assert_eq!(numbers(sumi, View::Done), [3]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn added_todo_becomes_an_issue(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_full(
+            Arc::new(|| Ok(issues())),
+            Arc::new(|_, _| Ok(())),
+            Arc::new(|draft| Ok(issue_from(9, draft))),
+            None,
+            cx,
+        );
+        cx.run_until_parked();
+
+        cx.simulate_input("new");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert!(sumi.drafts.is_empty());
+            assert_eq!(numbers(sumi, View::Inbox), [9, 3]);
+            assert_eq!(selected_number(sumi), Some(9));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unsent_todo_survives_a_restart_and_can_be_resent(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
+        let path = dir.join("drafts.json");
+        drafts::save(&path, &[Draft::new("a".into())]).unwrap();
+        let calls = AtomicUsize::new(0);
+        let create: Create = Arc::new(move |draft| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(not_sent()),
+            _ => Ok(issue_from(9, draft)),
+        });
+        let (sumi, cx) = open_full(
+            Arc::new(|| Ok(Vec::new())),
+            Arc::new(|_, _| Ok(())),
+            create,
+            Some(path.clone()),
+            cx,
+        );
+        cx.run_until_parked();
+
+        // Nothing is sent until asked to.
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.drafts.len(), 1));
+        cx.simulate_keystrokes("escape enter");
+        cx.run_until_parked();
+        assert_eq!(drafts::load(&path).unwrap().len(), 1);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(drafts::load(&path), Ok(Vec::new()));
+        sumi.read_with(cx, |sumi, _| assert_eq!(numbers(sumi, View::Inbox), [9]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn e_moves_an_unsent_todo_back_into_the_input(cx: &mut TestAppContext) {
+        let (sumi, cx) = open(cx);
+        cx.run_until_parked();
+
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape e");
+        cx.simulate_input("b");
+        sumi.read_with(cx, |sumi, cx| {
+            assert!(sumi.drafts.is_empty());
+            assert_eq!(sumi.input.read(cx).value(), "ab");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reload_settles_drafts_that_had_arrived(cx: &mut TestAppContext) {
+        let (sumi, cx) = open(cx);
+        cx.run_until_parked();
+
+        sumi.update(cx, |sumi, _| {
+            let mut arrived = Draft::new("a".into());
+            arrived.maybe_sent = true;
+            let mut missing = Draft::new("b".into());
+            missing.maybe_sent = true;
+            sumi.drafts = vec![arrived.clone(), missing.clone()];
+            // Created while the reload was running, so it is not in the fetched list.
+            sumi.created = vec![issue_from(10, &missing)];
+            sumi.created[0].number = 10;
+            sumi.drafts[1].id = Uuid::new_v4();
+
+            sumi.replace_issues(vec![issue_from(9, &arrived)]);
+            assert_eq!(sumi.drafts.len(), 1);
+            assert_eq!(sumi.drafts[0].text, "b");
+            assert_eq!(numbers(sumi, View::Inbox), [10, 9]);
         });
     }
 }

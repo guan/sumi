@@ -3,7 +3,8 @@
 A fast, personal todo app backed by GitHub issues. The name comes from the Japanese 済み (*sumi*, "done").
 Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
-The app currently lists issues and lets you complete and reopen them, which closes and reopens the issue on GitHub. Todos you add are only marked 未送信 (unsent); they are neither saved nor sent.
+You can list, add, complete and reopen todos. Every change goes straight to GitHub: adding creates an issue with the `inbox` label, and completing closes it.
+A todo that could not be sent is marked 未送信 (unsent) and kept on disk until you resend it.
 It uses `guan/todos` by default. Set the `SUMI_REPO` environment variable (`owner/name`) to use another repository.
 See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design decisions.
 
@@ -39,6 +40,8 @@ The first build takes a while because it compiles every dependency. Later builds
 - [ ] Issues appear under Inbox / Open / 完了 (done), and the reload button fetches them again
 - [ ] `Esc` moves to the list, `j` / `k` move the selection, `1` / `2` / `3` switch views, and `n` returns to the input
 - [ ] `x` or a click on the circle completes a todo, and reopens it in the 完了 view
+- [ ] An added todo appears in the Inbox, and `#dev` becomes a label if the repository has it
+- [ ] With the network off, an added todo is marked 未送信, survives a restart, and can be resent with `Enter` or edited with `e`
 - [ ] The colors follow the system light / dark appearance
 - [ ] Japanese text can be entered through the IME
 - [ ] The Enter that confirms an IME conversion does not add the todo; the next Enter does

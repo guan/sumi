@@ -5,6 +5,8 @@ use std::{collections::HashSet, path::PathBuf, process::Command, time::Duration}
 use serde::{Deserialize, Serialize};
 use ureq::{Agent, RequestBuilder, config::RedirectAuthHeaders};
 
+use crate::{INBOX_LABEL, drafts::Draft};
+
 const DEFAULT_REPO: &str = "guan/todos";
 const PER_PAGE: usize = 100;
 const API: &str = "https://api.github.com";
@@ -16,6 +18,7 @@ pub struct Issue {
     pub state: State,
     pub closed_at: Option<String>,
     pub labels: Vec<Label>,
+    body: Option<String>,
     /// Present only for PRs, which the issue list API also returns.
     pull_request: Option<serde::de::IgnoredAny>,
 }
@@ -35,6 +38,12 @@ pub struct Label {
 impl Issue {
     pub fn has_label(&self, name: &str) -> bool {
         self.labels.iter().any(|label| label.name == name)
+    }
+
+    pub fn is_from(&self, draft: &Draft) -> bool {
+        self.body
+            .as_ref()
+            .is_some_and(|body| body.contains(&draft.marker()))
     }
 }
 
@@ -66,14 +75,14 @@ pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, String> {
 
     let mut issues = Vec::new();
     for page in 1.. {
-        let batch = fetch_page(&agent, &token, repo, "state=open", page)?;
+        let batch = fetch_page(&agent, API, &token, repo, "state=open", page)?;
         let last = batch.len() < PER_PAGE;
         issues.extend(batch);
         if last {
             break;
         }
     }
-    let mut closed = fetch_page(&agent, &token, repo, "state=closed&sort=updated", 1)?;
+    let mut closed = fetch_page(&agent, API, &token, repo, "state=closed&sort=updated", 1)?;
     // Timestamps are ISO 8601, so they can be compared as strings.
     closed.sort_by(|a, b| b.closed_at.cmp(&a.closed_at));
     issues.extend(closed);
@@ -110,6 +119,130 @@ fn patch_state(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct SendError {
+    pub message: String,
+    /// The issue may exist even though the request failed.
+    pub maybe_sent: bool,
+}
+
+impl SendError {
+    fn not_sent(message: String) -> Self {
+        Self {
+            message,
+            maybe_sent: false,
+        }
+    }
+
+    fn unknown(message: String) -> Self {
+        Self {
+            message,
+            maybe_sent: true,
+        }
+    }
+}
+
+/// Creates an issue from a draft. Never creates it twice: whenever an earlier request may have
+/// gone through, this looks for its issue instead of sending blindly.
+pub fn create(repo: &str, draft: &Draft) -> Result<Issue, SendError> {
+    let token = token().map_err(|message| SendError {
+        message,
+        maybe_sent: draft.maybe_sent,
+    })?;
+    create_with(API, &token, repo, draft)
+}
+
+fn create_with(api: &str, token: &str, repo: &str, draft: &Draft) -> Result<Issue, SendError> {
+    #[derive(Serialize)]
+    struct Body<'a> {
+        title: &'a str,
+        body: String,
+        labels: Vec<String>,
+    }
+    let agent = agent();
+    if draft.maybe_sent {
+        let found = find(&agent, api, token, repo, draft).map_err(SendError::unknown)?;
+        if let Some(issue) = found {
+            return Ok(issue);
+        }
+    }
+    let known = fetch_labels(&agent, api, token, repo).map_err(SendError::not_sent)?;
+    let (title, mut labels) = split_labels(&draft.text, &known);
+    if !labels.iter().any(|label| label == INBOX_LABEL) {
+        labels.push(INBOX_LABEL.into());
+    }
+
+    let request = agent.post(format!("{api}/repos/{repo}/issues"));
+    let result = with_headers(request, token)
+        .send_json(Body {
+            title: &title,
+            body: draft.marker(),
+            labels,
+        })
+        .and_then(|mut response| response.body_mut().read_json::<Issue>());
+    match result {
+        Ok(issue) => Ok(issue),
+        Err(error @ ureq::Error::StatusCode(400..500)) => {
+            Err(SendError::not_sent(describe(&error, repo)))
+        }
+        // The issue may have been created without the response reaching us.
+        Err(error) => match find(&agent, api, token, repo, draft) {
+            Ok(Some(issue)) => Ok(issue),
+            Ok(None) | Err(_) => Err(SendError::unknown(describe(&error, repo))),
+        },
+    }
+}
+
+/// Uses the issue list rather than search, which takes a while to include new issues.
+fn find(
+    agent: &Agent,
+    api: &str,
+    token: &str,
+    repo: &str,
+    draft: &Draft,
+) -> Result<Option<Issue>, String> {
+    let issues = fetch_page(agent, api, token, repo, "state=all&sort=created", 1)?;
+    Ok(issues.into_iter().find(|issue| issue.is_from(draft)))
+}
+
+fn fetch_labels(agent: &Agent, api: &str, token: &str, repo: &str) -> Result<Vec<Label>, String> {
+    let mut labels = Vec::new();
+    for page in 1.. {
+        let url = format!("{api}/repos/{repo}/labels?per_page={PER_PAGE}&page={page}");
+        let batch: Vec<Label> = get(agent, &url, token, repo)?;
+        let last = batch.len() < PER_PAGE;
+        labels.extend(batch);
+        if last {
+            break;
+        }
+    }
+    Ok(labels)
+}
+
+/// Takes `#name` out of the text when the repository has that label.
+fn split_labels(text: &str, known: &[Label]) -> (String, Vec<String>) {
+    let mut labels = Vec::new();
+    let mut words = Vec::new();
+    for word in text.split_whitespace() {
+        // Label names are case-insensitive on GitHub.
+        let label = word.strip_prefix('#').and_then(|name| {
+            known
+                .iter()
+                .find(|label| label.name.to_lowercase() == name.to_lowercase())
+        });
+        match label {
+            Some(label) if labels.contains(&label.name) => {}
+            Some(label) => labels.push(label.name.clone()),
+            None => words.push(word),
+        }
+    }
+    if labels.is_empty() || words.is_empty() {
+        // Nothing to take out, or nothing would be left as the title.
+        return (text.trim().into(), Vec::new());
+    }
+    (words.join(" "), labels)
+}
+
 fn agent() -> Agent {
     Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
@@ -136,12 +269,22 @@ fn tidy(mut issues: Vec<Issue>) -> Vec<Issue> {
 
 fn fetch_page(
     agent: &Agent,
+    api: &str,
     token: &str,
     repo: &str,
     query: &str,
     page: usize,
 ) -> Result<Vec<Issue>, String> {
-    let url = format!("{API}/repos/{repo}/issues?{query}&per_page={PER_PAGE}&page={page}");
+    let url = format!("{api}/repos/{repo}/issues?{query}&per_page={PER_PAGE}&page={page}");
+    get(agent, &url, token, repo)
+}
+
+fn get<T: serde::de::DeserializeOwned>(
+    agent: &Agent,
+    url: &str,
+    token: &str,
+    repo: &str,
+) -> Result<T, String> {
     with_headers(agent.get(url), token)
         .call()
         .and_then(|mut response| response.body_mut().read_json())
@@ -159,6 +302,7 @@ fn describe(error: &ureq::Error, repo: &str) -> String {
         ureq::Error::StatusCode(404) => {
             format!("{repo} が見つからないか、権限がありません")
         }
+        ureq::Error::StatusCode(422) => "GitHubが内容を受け付けませんでした".into(),
         ureq::Error::StatusCode(code) => format!("GitHubがエラーを返しました（{code}）"),
         ureq::Error::Json(_) => "GitHubの応答を読み取れませんでした".into(),
         _ => "GitHubに接続できませんでした".into(),
@@ -252,53 +396,158 @@ mod tests {
         }
     }
 
-    /// Serves one request with `response` and returns what was received.
-    fn serve(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+    /// Serves the responses in order and returns the requests. An empty status drops the
+    /// connection without answering.
+    fn serve(responses: &[(&str, String)]) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read as _, Write as _};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let responses: Vec<_> = responses
+            .iter()
+            .map(|(status, body)| (status.to_string(), body.clone()))
+            .collect();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut received = String::new();
-            let mut buffer = [0; 1024];
-            while !received.contains('}') {
-                let read = stream.read(&mut buffer).unwrap();
-                assert_ne!(read, 0, "incomplete request: {received}");
-                received.push_str(std::str::from_utf8(&buffer[..read]).unwrap());
-            }
-            stream.write_all(response.as_bytes()).unwrap();
-            received
+            let serve_one = |(status, body): (String, String)| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut received = String::new();
+                let mut buffer = [0; 1024];
+                let complete = |received: &str| {
+                    received.ends_with("\r\n\r\n") && received.starts_with("GET")
+                        || received.ends_with('}')
+                };
+                while !complete(&received) {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "incomplete request: {received}");
+                    received.push_str(std::str::from_utf8(&buffer[..read]).unwrap());
+                }
+                if !status.is_empty() {
+                    let length = body.len();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                    )
+                    .unwrap();
+                }
+                received
+            };
+            responses.into_iter().map(serve_one).collect()
         });
         (api, server)
+    }
+
+    fn sent_json(request: &str) -> serde_json::Value {
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
     }
 
     #[test]
     fn set_state_sends_only_the_state() {
         let body = r#"{"number": 7, "title": "a", "state": "closed", "labels": []}"#;
-        let (api, server) = serve("200 OK", body);
+        let (api, server) = serve(&[("200 OK", body.into())]);
 
         assert_eq!(patch_state(&api, "t", "o/r", 7, State::Closed), Ok(()));
-        let request = server.join().unwrap();
+        let request = &server.join().unwrap()[0];
         assert!(request.starts_with("PATCH /repos/o/r/issues/7 HTTP/1.1"));
         assert!(request.contains("Bearer t"));
-        let (_, body) = request.split_once("\r\n\r\n").unwrap();
-        let body: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(body, serde_json::json!({"state": "closed"}));
+        assert_eq!(sent_json(request), serde_json::json!({"state": "closed"}));
     }
 
     #[test]
     fn set_state_fails_unless_github_confirms_it() {
         let unchanged = r#"{"number": 7, "title": "a", "state": "open", "labels": []}"#;
         for (status, body) in [("200 OK", unchanged), ("403 Forbidden", "{}")] {
-            let (api, server) = serve(status, body);
+            let (api, server) = serve(&[(status, body.into())]);
             assert!(patch_state(&api, "t", "o/r", 7, State::Closed).is_err());
             server.join().unwrap();
         }
+    }
+
+    const LABELS: &str = r#"[{"name": "dev"}, {"name": "inbox"}]"#;
+
+    fn created(draft: &Draft) -> String {
+        serde_json::json!({
+            "number": 9, "title": "a", "state": "open", "labels": [], "body": draft.marker()
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn create_sends_title_labels_and_marker() {
+        let draft = Draft::new("直す #Dev #unknown".into());
+        let (api, server) = serve(&[("200 OK", LABELS.into()), ("201 Created", created(&draft))]);
+
+        let issue = create_with(&api, "t", "o/r", &draft).unwrap();
+        assert!(issue.is_from(&draft));
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("POST /repos/o/r/issues HTTP/1.1"));
+        assert_eq!(
+            sent_json(&requests[1]),
+            serde_json::json!({
+                "title": "直す #unknown", "body": draft.marker(), "labels": ["dev", "inbox"]
+            })
+        );
+    }
+
+    #[test]
+    fn lost_response_is_looked_up_instead_of_sent_again() {
+        let draft = Draft::new("a".into());
+        let (api, server) = serve(&[
+            ("200 OK", LABELS.into()),
+            ("", String::new()),
+            ("200 OK", format!("[{}]", created(&draft))),
+        ]);
+
+        assert_eq!(create_with(&api, "t", "o/r", &draft).unwrap().number, 9);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn only_unclear_failures_count_as_maybe_sent() {
+        let draft = Draft::new("a".into());
+        let (api, server) = serve(&[
+            ("200 OK", LABELS.into()),
+            ("502 Bad Gateway", "{}".into()),
+            ("200 OK", "[]".into()),
+        ]);
+        let error = create_with(&api, "t", "o/r", &draft).unwrap_err();
+        assert!(error.maybe_sent);
+        server.join().unwrap();
+
+        let (api, server) = serve(&[
+            ("200 OK", LABELS.into()),
+            ("422 Unprocessable", "{}".into()),
+        ]);
+        let error = create_with(&api, "t", "o/r", &draft).unwrap_err();
+        assert!(!error.maybe_sent);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn resending_first_checks_for_the_issue() {
+        let mut draft = Draft::new("a".into());
+        draft.maybe_sent = true;
+        let (api, server) = serve(&[("200 OK", format!("[{}]", created(&draft)))]);
+        assert_eq!(create_with(&api, "t", "o/r", &draft).unwrap().number, 9);
+        server.join().unwrap();
+
+        // Without an answer to that check, nothing is created.
+        let (api, server) = serve(&[("503 Unavailable", "{}".into())]);
+        assert!(
+            create_with(&api, "t", "o/r", &draft)
+                .unwrap_err()
+                .maybe_sent
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn known_labels_are_taken_out_of_the_title() {
+        let known: Vec<Label> = serde_json::from_str(LABELS).unwrap();
+        let split = |text| split_labels(text, &known);
+        assert_eq!(split("#dev a #dev b"), ("a b".into(), vec!["dev".into()]));
+        assert_eq!(split("C# a  #1 #x"), ("C# a  #1 #x".into(), vec![]));
+        assert_eq!(split("#dev"), ("#dev".into(), vec![]));
     }
 }
