@@ -10,17 +10,17 @@ mod storage;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use drafts::Draft;
-use github::{Edit, Issue, SendError, State};
+use github::{Edit, EditError, Issue, SendError, State};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _, Theme,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit::{
-    Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity, FocusHandle,
+    Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     prelude::FluentBuilder as _, px, size,
 };
 use palette::Palette;
@@ -33,6 +33,7 @@ const PRIORITY_LABEL: &str = "high-priority";
 
 const LIST_CONTEXT: &str = "TodoList";
 const ADD_CONTEXT: &str = "AddTodo";
+const EDIT_CONTEXT: &str = "EditTitle";
 
 gpui_kit::actions!(
     sumi,
@@ -40,7 +41,9 @@ gpui_kit::actions!(
         ToggleDone,
         ToggleInbox,
         Resend,
-        Rewrite,
+        EditSelected,
+        CancelEdit,
+        OpenInBrowser,
         SelectNext,
         SelectPrevious,
         FocusInput,
@@ -64,11 +67,13 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("x", ToggleDone, list),
         KeyBinding::new("m", ToggleInbox, list),
         KeyBinding::new("enter", Resend, list),
-        KeyBinding::new("e", Rewrite, list),
+        KeyBinding::new("e", EditSelected, list),
+        KeyBinding::new("o", OpenInBrowser, list),
         KeyBinding::new("n", FocusInput, list),
         KeyBinding::new("1", ShowInbox, list),
         KeyBinding::new("2", ShowOpen, list),
         KeyBinding::new("3", ShowDone, list),
+        KeyBinding::new("escape", CancelEdit, Some("EditTitle > Input")),
         KeyBinding::new("escape", FocusList, input),
         KeyBinding::new("down", FocusList, input),
     ]);
@@ -92,13 +97,15 @@ const SEAL_TIME: Duration = Duration::from_millis(650);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Fetch = Arc<dyn Fn() -> Result<Vec<Issue>, String> + Send + Sync>;
-type Apply = Arc<dyn Fn(u64, Edit) -> Result<(), String> + Send + Sync>;
+type Apply = Arc<dyn Fn(u64, &Edit) -> Result<(), EditError> + Send + Sync>;
 type Create = Arc<dyn Fn(&Draft) -> Result<Issue, SendError> + Send + Sync>;
 
 #[derive(Clone)]
 struct Backend {
     fetch: Fetch,
     create: Create,
+    /// `None` if the setting is invalid.
+    repo: Option<String>,
     /// Where unsent todos and the cached list are kept. `None` if there is no place for them.
     dir: Option<PathBuf>,
     apply: Apply,
@@ -110,6 +117,7 @@ struct Backend {
 struct Change {
     state: Option<State>,
     inbox: Option<bool>,
+    title: Option<String>,
     sending: bool,
     /// The seal is showing, and the row has not moved to the done view yet.
     sealing: bool,
@@ -191,12 +199,18 @@ impl Row {
     }
 }
 
-fn apply_edit(issues: &mut Vec<Issue>, number: u64, edit: Edit) {
+fn apply_edit(issues: &mut Vec<Issue>, number: u64, edit: &Edit) {
+    let issue = issues.iter_mut().find(|issue| issue.number == number);
     match edit {
-        Edit::State(state) => move_to_state(issues, number, state),
+        Edit::State(state) => move_to_state(issues, number, *state),
         Edit::Inbox(inbox) => {
-            if let Some(issue) = issues.iter_mut().find(|issue| issue.number == number) {
-                issue.set_inbox(inbox);
+            if let Some(issue) = issue {
+                issue.set_inbox(*inbox);
+            }
+        }
+        Edit::Title { to, .. } => {
+            if let Some(issue) = issue {
+                issue.title = to.clone();
             }
         }
     }
@@ -220,8 +234,17 @@ fn move_to_state(issues: &mut Vec<Issue>, number: u64, state: State) {
     issues.insert(index, issue);
 }
 
+/// The title being edited in place.
+struct Editing {
+    number: u64,
+    /// The title when editing started.
+    original: String,
+}
+
 struct Sumi {
     input: Entity<InputState>,
+    title_input: Entity<InputState>,
+    editing: Option<Editing>,
     list_focus: FocusHandle,
     /// Selection and scroll position are kept per view.
     selected: [usize; 3],
@@ -241,7 +264,7 @@ struct Sumi {
     startup_error: Option<SharedString>,
     backend: Backend,
     changes: HashMap<u64, Change>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Sumi {
@@ -251,9 +274,16 @@ impl Sumi {
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
         });
-        let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+        let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.add(window, cx),
+            InputEvent::Focus => this.commit_title(window, cx),
+            _ => {}
+        });
+        let title_input = cx.new(|cx| InputState::new(window, cx));
+        let title_enter = cx.subscribe_in(&title_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.add(window, cx);
+                this.commit_title(window, cx);
+                window.focus(&this.list_focus, cx);
             }
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -266,6 +296,8 @@ impl Sumi {
         let issues = backend.dir.as_deref().and_then(storage::load_cache);
         let mut this = Self {
             input,
+            title_input,
+            editing: None,
             list_focus: cx.focus_handle(),
             selected: [0; 3],
             scroll: Default::default(),
@@ -279,7 +311,7 @@ impl Sumi {
             startup_error,
             backend,
             changes: HashMap::new(),
-            _subscriptions: [appearance, enter],
+            _subscriptions: [appearance, enter, title_enter],
         };
         this.reload(cx);
         this
@@ -301,10 +333,10 @@ impl Sumi {
                 this.loading = false;
                 match result {
                     Ok(issues) => {
-                        this.replace_issues(issues);
+                        this.error = None;
+                        this.replace_issues(issues, cx);
                         this.created.clear();
                         this.cached = false;
-                        this.error = None;
                         this.save_cache();
                     }
                     Err(error) if this.cached => {
@@ -323,7 +355,7 @@ impl Sumi {
     }
 
     /// Uses the fetched list, except for changes made here while it was being fetched.
-    fn replace_issues(&mut self, mut issues: Vec<Issue>) {
+    fn replace_issues(&mut self, mut issues: Vec<Issue>, cx: &mut Context<Self>) {
         for issue in &self.created {
             if !issues.iter().any(|other| other.number == issue.number) {
                 issues.insert(0, issue.clone());
@@ -346,20 +378,40 @@ impl Sumi {
                 issues.extend(current.filter(|issue| issue.number == number).cloned());
             }
             if let Some(inbox) = change.inbox {
-                apply_edit(&mut issues, number, Edit::Inbox(inbox));
+                apply_edit(&mut issues, number, &Edit::Inbox(inbox));
+            }
+            if let Some(to) = change.title.clone() {
+                let from = String::new();
+                apply_edit(&mut issues, number, &Edit::Title { from, to });
             }
             if let Some(state) = change.state
                 && !change.sealing
             {
-                apply_edit(&mut issues, number, Edit::State(state));
+                apply_edit(&mut issues, number, &Edit::State(state));
             }
         }
         self.keeping_selection(|this| {
             this.drafts = remaining;
             this.issues = Some(issues);
         });
+        self.drop_hidden_edit(cx);
         if drafts_changed {
             self.save_drafts();
+        }
+    }
+
+    /// Ends editing if the todo has left this view. Shows what was typed, so it can be copied.
+    fn drop_hidden_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        let number = Some(editing.number);
+        if !self.rows(self.view).iter().any(|row| row.number == number) {
+            let text = self.title_input.read(cx).value();
+            self.error =
+                Some(format!("ほかで移動されたため、「{text}」への変更をやめました").into());
+            self.editing = None;
+            cx.notify();
         }
     }
 
@@ -387,7 +439,7 @@ impl Sumi {
         }
     }
 
-    fn edit_issue(&mut self, number: u64, edit: Edit) {
+    fn edit_issue(&mut self, number: u64, edit: &Edit) {
         self.keeping_selection(|this| {
             if let Some(issues) = &mut this.issues {
                 apply_edit(issues, number, edit);
@@ -401,13 +453,18 @@ impl Sumi {
         self.issues.iter().flatten().find(|i| i.number == number)
     }
 
-    fn toggle_done_selected(&mut self, _: &ToggleDone, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_done_selected(
+        &mut self,
+        _: &ToggleDone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(number) = self.selected_issue().map(|issue| issue.number) {
-            self.toggle_done(number, cx);
+            self.toggle_done(number, window, cx);
         }
     }
 
-    fn toggle_done(&mut self, number: u64, cx: &mut Context<Self>) {
+    fn toggle_done(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(issue) = self.issues.iter().flatten().find(|i| i.number == number) else {
             return;
         };
@@ -416,11 +473,16 @@ impl Sumi {
             State::Closed => (State::Open, "再開"),
         };
         let undo = Edit::State(issue.state);
-        self.apply(number, Edit::State(state), undo, name, cx);
+        self.apply(number, Edit::State(state), undo, name, window, cx);
     }
 
     /// Moves a todo between the inbox and the open view.
-    fn toggle_inbox_selected(&mut self, _: &ToggleInbox, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_inbox_selected(
+        &mut self,
+        _: &ToggleInbox,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(issue) = self.selected_issue().filter(|i| i.state == State::Open) else {
             return;
         };
@@ -431,7 +493,14 @@ impl Sumi {
             "Inboxへ移動"
         };
         let number = issue.number;
-        self.apply(number, Edit::Inbox(!inbox), Edit::Inbox(inbox), name, cx);
+        self.apply(
+            number,
+            Edit::Inbox(!inbox),
+            Edit::Inbox(inbox),
+            name,
+            window,
+            cx,
+        );
     }
 
     /// Changes the screen first and sends right away. Puts it back with `undo` if that fails.
@@ -441,6 +510,7 @@ impl Sumi {
         edit: Edit,
         undo: Edit,
         name: &'static str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(issue) = self.issues.iter().flatten().find(|i| i.number == number) else {
@@ -452,9 +522,10 @@ impl Sumi {
             return;
         }
         change.sending = true;
-        match edit {
-            Edit::State(state) => change.state = Some(state),
-            Edit::Inbox(inbox) => change.inbox = Some(inbox),
+        match &edit {
+            Edit::State(state) => change.state = Some(*state),
+            Edit::Inbox(inbox) => change.inbox = Some(*inbox),
+            Edit::Title { to, .. } => change.title = Some(to.clone()),
         }
         self.error = None;
         if edit == Edit::State(State::Closed) {
@@ -467,7 +538,7 @@ impl Sumi {
             })
             .detach();
         } else {
-            self.edit_issue(number, edit);
+            self.edit_issue(number, &edit);
         }
         cx.notify();
 
@@ -475,25 +546,48 @@ impl Sumi {
         let guard = self.backend.pending.start();
         let result = cx.background_executor().spawn(async move {
             let _guard = guard;
-            apply(number, edit)
+            (apply(number, &edit), edit)
         });
-        cx.spawn(async move |this, cx| {
-            let result = result.await;
-            this.update(cx, |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, edit) = result.await;
+            this.update_in(cx, |this, window, cx| {
                 if let Some(change) = this.changes.get_mut(&number) {
                     change.sending = false;
                     if result.is_err() {
                         change.sealing = false;
-                        match edit {
+                        match &edit {
                             Edit::State(_) => change.state = None,
                             Edit::Inbox(_) => change.inbox = None,
+                            Edit::Title { .. } => change.title = None,
                         }
                     }
                 }
-                if let Err(error) = result {
-                    this.edit_issue(number, undo);
-                    this.error =
-                        Some(format!("「{title}」を{name}できませんでした。{error}").into());
+                match result {
+                    Ok(()) => {}
+                    Err(EditError::Failed(error)) => {
+                        this.edit_issue(number, &undo);
+                        this.error =
+                            Some(format!("「{title}」を{name}できませんでした。{error}").into());
+                        if let Edit::Title { from, to } = edit {
+                            this.reopen_title(number, from, to, window, cx);
+                        }
+                    }
+                    Err(EditError::TitleChanged(latest)) => {
+                        if let Edit::Title { from, to } = edit {
+                            let undo = Edit::Title {
+                                from,
+                                to: latest.clone(),
+                            };
+                            this.edit_issue(number, &undo);
+                            this.error = Some(
+                                format!(
+                                    "ほかで「{latest}」に変更されていたため、「{to}」にしませんでした"
+                                )
+                                .into(),
+                            );
+                            this.reopen_title(number, latest, to, window, cx);
+                        }
+                    }
                 }
                 this.save_cache();
                 this.forget_settled(number);
@@ -504,13 +598,91 @@ impl Sumi {
         .detach();
     }
 
+    fn edit_selected(&mut self, _: &EditSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_draft().is_some() {
+            return self.rewrite_selected(window, cx);
+        }
+        let Some(issue) = self.selected_issue() else {
+            return;
+        };
+        let busy = |change: &Change| change.sending || change.sealing;
+        if !self.changes.get(&issue.number).is_some_and(busy) {
+            let title = issue.title.clone();
+            self.edit_title(issue.number, title.clone(), title, window, cx);
+        }
+    }
+
+    fn edit_title(
+        &mut self,
+        number: u64,
+        original: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing = Some(Editing { number, original });
+        self.title_input.update(cx, |input, cx| {
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Gives back what was typed, unless the user has moved on to something else.
+    fn reopen_title(
+        &mut self,
+        number: u64,
+        original: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected_issue().is_some_and(|i| i.number == number);
+        if selected && self.list_focus.is_focused(window) {
+            self.edit_title(number, original, text, window, cx);
+        }
+    }
+
+    /// Saves the title being edited. Blank or unchanged titles are not sent.
+    fn commit_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Editing { number, original }) = self.editing.take() else {
+            return;
+        };
+        cx.notify();
+        let to = self.title_input.read(cx).value().trim().to_string();
+        if to.is_empty() || to == original {
+            return;
+        }
+        let undo = Edit::Title {
+            from: to.clone(),
+            to: original.clone(),
+        };
+        let edit = Edit::Title { from: original, to };
+        self.apply(number, edit, undo, "変更", window, cx);
+    }
+
+    fn cancel_title(&mut self, _: &CancelEdit, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.error = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    fn open_selected(&mut self, _: &OpenInBrowser, _: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(repo), Some(issue)) = (&self.backend.repo, self.selected_issue()) {
+            cx.open_url(&github::issue_url(repo, issue.number));
+        }
+    }
+
     fn finish_sealing(&mut self, number: u64, cx: &mut Context<Self>) {
         // Nothing to do if sending has already failed and the todo was put back.
         let Some(change) = self.changes.get_mut(&number).filter(|c| c.sealing) else {
             return;
         };
         change.sealing = false;
-        self.edit_issue(number, Edit::State(State::Closed));
+        self.edit_issue(number, &Edit::State(State::Closed));
         self.save_cache();
         self.forget_settled(number);
         cx.notify();
@@ -580,6 +752,7 @@ impl Sumi {
     }
 
     fn show(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_title(window, cx);
         self.view = view;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -719,7 +892,7 @@ impl Sumi {
     }
 
     /// Moves an unsent todo back into the input, to change it or to drop it.
-    fn rewrite_selected(&mut self, _: &Rewrite, window: &mut Window, cx: &mut Context<Self>) {
+    fn rewrite_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.selected_draft().filter(|draft| !draft.sending) else {
             return;
         };
@@ -799,6 +972,59 @@ fn render_hint(keys: &'static str, label: &'static str, colors: Palette) -> impl
 }
 
 impl Sumi {
+    /// The keys that work right now.
+    fn hints(&self, in_list: bool) -> &'static [(&'static str, &'static str)] {
+        if self.editing.is_some() {
+            return &[("enter", "保存"), ("esc", "やめる")];
+        }
+        if !in_list {
+            return &[("enter", "追加"), ("esc", "一覧へ")];
+        }
+        if self.selected_draft().is_some() {
+            return &[
+                ("j k", "移動"),
+                ("enter", "再送"),
+                ("e", "書き直す"),
+                ("n", "書く"),
+                ("1 2 3", "切替"),
+            ];
+        }
+        match self.view {
+            View::Inbox => &[
+                ("j k", "移動"),
+                ("x", "完了"),
+                ("m", "Openへ"),
+                ("e", "編集"),
+                ("o", "開く"),
+                ("n", "書く"),
+                ("1 2 3", "切替"),
+            ],
+            View::Open => &[
+                ("j k", "移動"),
+                ("x", "完了"),
+                ("m", "Inboxへ"),
+                ("e", "編集"),
+                ("o", "開く"),
+                ("n", "書く"),
+                ("1 2 3", "切替"),
+            ],
+            View::Done => &[
+                ("j k", "移動"),
+                ("x", "再開"),
+                ("e", "編集"),
+                ("o", "開く"),
+                ("n", "書く"),
+                ("1 2 3", "切替"),
+            ],
+        }
+    }
+
+    fn is_editing(&self, number: Option<u64>) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| Some(editing.number) == number)
+    }
+
     fn render_tab(
         &self,
         view: View,
@@ -833,6 +1059,7 @@ impl Sumi {
         let done = matches!(row.mark, Mark::Done | Mark::Sealed);
         let sealed = row.mark == Mark::Sealed;
         let number = row.number;
+        let editing = self.is_editing(number);
         let unsent = row
             .draft
             .filter(|_| row.mark == Mark::Draft { sending: false });
@@ -857,24 +1084,42 @@ impl Sumi {
                             .aria_label(row.title.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
+                                this.commit_title(window, cx);
                                 window.focus(&this.list_focus, cx);
                                 this.select(index, cx);
-                                this.toggle_done(number, cx);
+                                this.toggle_done(number, window, cx);
                             }))
                     })
                     .child(render_mark(row.mark, colors)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    // Only the selected row shows its whole title. `truncate` would also clip
-                    // the ellipsis, which can end slightly past the measured width.
-                    .when(!selected, |title| title.whitespace_nowrap().text_ellipsis())
-                    .when(done, |title| title.text_color(colors.muted))
-                    .when(sealed, |title| title.line_through())
-                    .child(row.title),
-            )
+            .when(editing, |row| {
+                row.child(
+                    div()
+                        .key_context(EDIT_CONTEXT)
+                        .on_action(cx.listener(Self::cancel_title))
+                        .flex_1()
+                        .min_w_0()
+                        // The input is taller than a line. Centering it in one keeps the row
+                        // from moving when editing starts.
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .child(Input::new(&self.title_input).appearance(false).p_0()),
+                )
+            })
+            .when(!editing, |element| {
+                element.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        // Only the selected row shows its whole title. `truncate` would also clip
+                        // the ellipsis, which can end slightly past the measured width.
+                        .when(!selected, |title| title.whitespace_nowrap().text_ellipsis())
+                        .when(done, |title| title.text_color(colors.muted))
+                        .when(sealed, |title| title.line_through())
+                        .child(row.title.clone()),
+                )
+            })
             .child(
                 div()
                     .flex_none()
@@ -900,15 +1145,22 @@ impl Sumi {
                         .child("未送信 · 再送"),
                 )
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.list_focus, cx);
-                this.select(index, cx);
-            }))
+            .when(!editing, |row| {
+                row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.commit_title(window, cx);
+                    window.focus(&this.list_focus, cx);
+                    this.select(index, cx);
+                }))
+            })
     }
 }
 
 impl Render for Sumi {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The title input is gone once editing ends, so it must not keep the keyboard.
+        if self.editing.is_none() && self.title_input.focus_handle(cx).is_focused(window) {
+            window.focus(&self.list_focus, cx);
+        }
         let colors = Palette::new(cx.theme().is_dark());
         let rows = self.rows(self.view);
         let placeholder = rows.is_empty().then(|| {
@@ -924,17 +1176,17 @@ impl Render for Sumi {
             .list_focus
             .is_focused(window)
             .then_some(self.selected[self.view as usize]);
-        let on_draft = selected.is_some() && self.selected_draft().is_some();
         let mut after_priority = false;
         let mut elements = Vec::with_capacity(rows.len());
         for (index, row) in rows.into_iter().enumerate() {
             let priority = row.priority;
+            let editing = self.is_editing(row.number);
             let starts_group = after_priority && !priority;
             after_priority = priority;
             elements.push(self.render_row(
                 index,
                 row,
-                selected == Some(index),
+                selected == Some(index) || editing,
                 starts_group,
                 colors,
                 cx,
@@ -1005,14 +1257,18 @@ impl Render for Sumi {
             .child(
                 div()
                     .id(self.view.name())
-                    .key_context(LIST_CONTEXT)
+                    // While editing, keys like `j` are text.
+                    .when(self.editing.is_none(), |list| {
+                        list.key_context(LIST_CONTEXT)
+                    })
                     .track_focus(&self.list_focus)
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::select_previous))
                     .on_action(cx.listener(Self::toggle_done_selected))
                     .on_action(cx.listener(Self::toggle_inbox_selected))
                     .on_action(cx.listener(Self::resend_selected))
-                    .on_action(cx.listener(Self::rewrite_selected))
+                    .on_action(cx.listener(Self::edit_selected))
+                    .on_action(cx.listener(Self::open_selected))
                     .on_action(cx.listener(Self::focus_input))
                     .on_action(cx.listener(|this, _: &ShowInbox, window, cx| {
                         this.show(View::Inbox, window, cx)
@@ -1043,28 +1299,11 @@ impl Render for Sumi {
                     .border_color(colors.line)
                     .text_size(px(12.))
                     .text_color(colors.muted)
-                    .child(render_hint("j k", "移動", colors))
-                    .map(|hints| {
-                        if on_draft {
-                            hints
-                                .child(render_hint("enter", "再送", colors))
-                                .child(render_hint("e", "書き直す", colors))
-                        } else if self.view == View::Done {
-                            hints.child(render_hint("x", "再開", colors))
-                        } else {
-                            let destination = if self.view == View::Inbox {
-                                "Openへ"
-                            } else {
-                                "Inboxへ"
-                            };
-                            hints
-                                .child(render_hint("x", "完了", colors))
-                                .child(render_hint("m", destination, colors))
-                        }
-                    })
-                    .child(render_hint("n", "書く", colors))
-                    .child(render_hint("esc", "一覧へ", colors))
-                    .child(render_hint("1 2 3", "切替", colors)),
+                    .children(
+                        self.hints(selected.is_some())
+                            .iter()
+                            .map(|(keys, label)| render_hint(keys, label, colors)),
+                    ),
             )
     }
 }
@@ -1100,12 +1339,14 @@ fn main() {
                     })?;
                     github::create(&repo, draft)
                 }),
+                repo: github::repo_from_env().ok(),
                 dir: github::repo_from_env()
                     .ok()
                     .and_then(|repo| storage::dir(&repo)),
                 fetch: Arc::new(|| github::fetch_issues(&github::repo_from_env()?)),
                 apply: Arc::new(|number, edit| {
-                    github::edit(&github::repo_from_env()?, number, edit)
+                    let repo = github::repo_from_env()?;
+                    github::edit(&repo, number, edit)
                 }),
                 pending: Pending::default(),
             };
@@ -1176,6 +1417,7 @@ mod tests {
         let backend = Backend {
             fetch,
             create,
+            repo: Some("o/r".into()),
             dir,
             apply,
             pending: Pending::default(),
@@ -1354,7 +1596,7 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
         let apply: Apply = Arc::new(move |number, edit| {
-            log.lock().unwrap().push((number, edit));
+            log.lock().unwrap().push((number, edit.clone()));
             Ok(())
         });
         let (sumi, cx) = open_backend(Arc::new(|| Ok(priority_issues())), apply, cx);
@@ -1395,7 +1637,7 @@ mod tests {
     fn failed_completion_puts_the_todo_back(cx: &mut TestAppContext) {
         let (sumi, cx) = open_backend(
             Arc::new(|| Ok(priority_issues())),
-            Arc::new(|_, _| Err("失敗".into())),
+            Arc::new(|_, _| Err(EditError::Failed("失敗".into()))),
             cx,
         );
         cx.run_until_parked();
@@ -1420,16 +1662,16 @@ mod tests {
         let (sumi, cx) = open_with(Arc::new(|| Ok(priority_issues())), cx);
         cx.run_until_parked();
 
-        sumi.update(cx, |sumi, cx| {
+        sumi.update_in(cx, |sumi, window, cx| {
             // As if a reload had started before the todo was completed.
             sumi.loading = true;
-            sumi.toggle_done(3, cx);
+            sumi.toggle_done(3, window, cx);
         });
         cx.run_until_parked();
         cx.executor().advance_clock(SEAL_TIME);
         cx.run_until_parked();
-        sumi.update(cx, |sumi, _| {
-            sumi.replace_issues(priority_issues());
+        sumi.update(cx, |sumi, cx| {
+            sumi.replace_issues(priority_issues(), cx);
             assert_eq!(numbers(sumi, View::Open), [1, 2]);
             assert_eq!(numbers(sumi, View::Done), [3]);
         });
@@ -1507,7 +1749,7 @@ mod tests {
         let (sumi, cx) = open(cx);
         cx.run_until_parked();
 
-        sumi.update(cx, |sumi, _| {
+        sumi.update(cx, |sumi, cx| {
             let mut arrived = Draft::new("a".into());
             arrived.maybe_sent = true;
             let mut missing = Draft::new("b".into());
@@ -1518,7 +1760,7 @@ mod tests {
             sumi.created[0].number = 10;
             sumi.drafts[1].id = Uuid::new_v4();
 
-            sumi.replace_issues(vec![issue_from(9, &arrived)]);
+            sumi.replace_issues(vec![issue_from(9, &arrived)], cx);
             assert_eq!(sumi.drafts.len(), 1);
             assert_eq!(sumi.drafts[0].text, "b");
             assert_eq!(numbers(sumi, View::Inbox), [10, 9]);
@@ -1558,7 +1800,7 @@ mod tests {
     fn failed_move_puts_the_todo_back(cx: &mut TestAppContext) {
         let (sumi, cx) = open_backend(
             Arc::new(|| Ok(issues())),
-            Arc::new(|_, _| Err("失敗".into())),
+            Arc::new(|_, _| Err(EditError::Failed("失敗".into()))),
             cx,
         );
         cx.run_until_parked();
@@ -1580,12 +1822,12 @@ mod tests {
         sumi.update(cx, |sumi, _| sumi.loading = true);
         cx.simulate_keystrokes("escape m");
         cx.run_until_parked();
-        sumi.update(cx, |sumi, cx| sumi.toggle_done(3, cx));
+        sumi.update_in(cx, |sumi, window, cx| sumi.toggle_done(3, window, cx));
         cx.run_until_parked();
         cx.executor().advance_clock(SEAL_TIME);
         cx.run_until_parked();
-        sumi.update(cx, |sumi, _| {
-            sumi.replace_issues(issues());
+        sumi.update(cx, |sumi, cx| {
+            sumi.replace_issues(issues(), cx);
             assert_eq!(numbers(sumi, View::Done), [3, 1]);
             let issue = sumi.issues_in(View::Done).next().unwrap();
             assert!(!issue.has_label(INBOX_LABEL));
@@ -1622,7 +1864,7 @@ mod tests {
         let (_, cx) = open_full(
             Arc::new(|| Ok(issues())),
             Arc::new(move |_, _| match calls.fetch_add(1, Ordering::SeqCst) {
-                0 => Err("失敗".into()),
+                0 => Err(EditError::Failed("失敗".into())),
                 _ => Ok(()),
             }),
             Arc::new(|draft| Ok(issue_from(9, draft))),
@@ -1654,5 +1896,114 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(find(9).title, "new");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn title(sumi: &Sumi, number: u64) -> String {
+        let issue = sumi.issues.iter().flatten().find(|i| i.number == number);
+        issue.unwrap().title.clone()
+    }
+
+    #[gpui_kit::test]
+    fn e_edits_the_title_in_place(cx: &mut TestAppContext) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let apply: Apply = Arc::new(move |number, edit| {
+            log.lock().unwrap().push((number, edit.clone()));
+            Ok(())
+        });
+        let (sumi, cx) = open_backend(Arc::new(|| Ok(issues())), apply, cx);
+        cx.run_until_parked();
+
+        // Escape drops the change, and an unchanged title is not sent.
+        cx.simulate_keystrokes("escape e");
+        cx.simulate_input("j");
+        cx.simulate_keystrokes("escape e enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| assert_eq!(title(sumi, 3), "a"));
+        assert!(sent.lock().unwrap().is_empty());
+
+        // Keys of the list are text here. Switching views saves.
+        cx.simulate_keystrokes("e");
+        cx.simulate_input("jx2");
+        cx.simulate_keystrokes("enter 2 e");
+        cx.simulate_input("!");
+        sumi.update_in(cx, |sumi, window, cx| sumi.show(View::Inbox, window, cx));
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(title(sumi, 3), "ajx2");
+            assert_eq!(title(sumi, 2), "b!");
+            assert!(sumi.editing.is_none());
+        });
+        let edit = |from: &str, to: &str| Edit::Title {
+            from: from.into(),
+            to: to.into(),
+        };
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [(3, edit("a", "ajx2")), (2, edit("b", "b!"))]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn title_changed_elsewhere_is_shown_and_can_be_edited_again(cx: &mut TestAppContext) {
+        let calls = AtomicUsize::new(0);
+        let apply: Apply = Arc::new(move |_, edit| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(EditError::TitleChanged("latest".into())),
+            _ => {
+                assert!(matches!(edit, Edit::Title { from, .. } if from == "latest"));
+                Ok(())
+            }
+        });
+        let (sumi, cx) = open_backend(Arc::new(|| Ok(issues())), apply, cx);
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape e");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, cx| {
+            assert_eq!(title(sumi, 3), "latest");
+            assert!(sumi.error.as_ref().unwrap().contains("latest"));
+            assert_eq!(sumi.title_input.read(cx).value(), "ab");
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(title(sumi, 3), "ab");
+            assert!(sumi.error.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editing_ends_if_the_todo_leaves_the_view(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape e");
+        cx.simulate_input("bc");
+        sumi.update(cx, |sumi, cx| {
+            let mut issues = issues();
+            issues[0].set_inbox(false);
+            sumi.replace_issues(issues, cx);
+            assert!(sumi.editing.is_none());
+            assert!(sumi.error.as_ref().unwrap().contains("abc"));
+        });
+        cx.run_until_parked();
+        // The keyboard goes back to the list.
+        cx.simulate_keystrokes("2");
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.view, View::Open));
+    }
+
+    #[gpui_kit::test]
+    fn o_opens_the_issue(cx: &mut TestAppContext) {
+        let (_, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape o");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/o/r/issues/3")
+        );
     }
 }

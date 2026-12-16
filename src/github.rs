@@ -40,11 +40,29 @@ pub struct Label {
 }
 
 /// A change to one aspect of an issue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
     State(State),
     /// Whether the issue has the inbox label.
     Inbox(bool),
+    /// `from` is the title when editing started, to notice edits made elsewhere.
+    Title {
+        from: String,
+        to: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditError {
+    Failed(String),
+    /// The title was changed elsewhere, to the one given here. Nothing was sent.
+    TitleChanged(String),
+}
+
+impl From<String> for EditError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
 impl Issue {
@@ -66,6 +84,10 @@ impl Issue {
             .as_ref()
             .is_some_and(|body| body.contains(&draft.marker()))
     }
+}
+
+pub fn issue_url(repo: &str, number: u64) -> String {
+    format!("https://github.com/{repo}/issues/{number}")
 }
 
 /// The target repository. Override it with `SUMI_REPO` (`owner/name`).
@@ -112,12 +134,48 @@ pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, String> {
 }
 
 /// Sends only what changed, so edits made elsewhere are left alone.
-pub fn edit(repo: &str, number: u64, edit: Edit) -> Result<(), String> {
+pub fn edit(repo: &str, number: u64, edit: &Edit) -> Result<(), EditError> {
     let token = token()?;
     match edit {
-        Edit::State(state) => patch_state(API, &token, repo, number, state),
-        Edit::Inbox(inbox) => set_inbox(API, &token, repo, number, inbox),
+        Edit::State(state) => patch_state(API, &token, repo, number, *state)?,
+        Edit::Inbox(inbox) => set_inbox(API, &token, repo, number, *inbox)?,
+        Edit::Title { from, to } => patch_title(API, &token, repo, number, from, to)?,
     }
+    Ok(())
+}
+
+/// GitHub cannot update a title only if it is unchanged, so this checks right before sending.
+/// A change made in between is overwritten.
+fn patch_title(
+    api: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+    from: &str,
+    to: &str,
+) -> Result<(), EditError> {
+    #[derive(Serialize)]
+    struct Body<'a> {
+        title: &'a str,
+    }
+    let agent = agent();
+    let url = format!("{api}/repos/{repo}/issues/{number}");
+    let current: Issue = get(&agent, &url, token, repo)?;
+    if current.title == to {
+        // An earlier request went through without its response reaching us.
+        return Ok(());
+    }
+    if current.title != from {
+        return Err(EditError::TitleChanged(current.title));
+    }
+    let updated: Issue = with_headers(agent.patch(&url), token)
+        .send_json(Body { title: to })
+        .and_then(|mut response| response.body_mut().read_json())
+        .map_err(|error| describe(&error, repo))?;
+    if updated.title == from {
+        return Err(EditError::Failed(UNCONFIRMED.into()));
+    }
+    Ok(())
 }
 
 /// Adds or removes the inbox label alone, without replacing the others.
@@ -631,5 +689,31 @@ mod tests {
             assert_eq!(result.is_ok(), expected);
             server.join().unwrap();
         }
+    }
+
+    fn titled(title: &str) -> (&'static str, String) {
+        let issue = serde_json::json!({"number": 7, "title": title, "state": "open", "labels": []});
+        ("200 OK", issue.to_string())
+    }
+
+    #[test]
+    fn title_is_sent_only_if_unchanged_on_github() {
+        let (api, server) = serve(&[titled("old"), titled("new")]);
+        assert_eq!(patch_title(&api, "t", "o/r", 7, "old", "new"), Ok(()));
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("PATCH /repos/o/r/issues/7 HTTP/1.1"));
+        assert_eq!(sent_json(&requests[1]), serde_json::json!({"title": "new"}));
+
+        // The server answers only the check, so a second request would fail.
+        let (api, server) = serve(&[titled("other")]);
+        assert_eq!(
+            patch_title(&api, "t", "o/r", 7, "old", "new"),
+            Err(EditError::TitleChanged("other".into()))
+        );
+        server.join().unwrap();
+
+        let (api, server) = serve(&[titled("new")]);
+        assert_eq!(patch_title(&api, "t", "o/r", 7, "old", "new"), Ok(()));
+        server.join().unwrap();
     }
 }
