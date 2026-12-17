@@ -95,9 +95,10 @@ GitHub issueを裏側に使う、個人用の速いtodoアプリ。名前は「�
 - [x] 追加を送信する。失敗と再送は手元の偽サーバーだけで確認
 - [x] 題名の編集と、ブラウザで開く操作
 - [x] ブラウザでのログインと、ログインしていないときの案内
-- [x] GitHub App（`sumi-todo`、本人専用）を登録し、`src/auth.rs` にClient IDを入れる
+- [x] GitHub App（`sumi-todo`）を登録し、`src/auth.rs` にClient IDを入れる
 - [x] アイコンを作り、Macの `.app` にまとめる（`scripts/bundle-mac.sh`）
 - [x] 公式ページを作る（`site/`、GitHub Pages）
 - [x] 対象のリポジトリをアプリの中で選べるようにする（ほかの人が `SUMI_REPO` なしで使えるように）
 - [ ] 検索
-- [ ] Windowsの実機で確認する
+- [x] Windows版を作る（`scripts/bundle-windows.ps1`）。組み立て、テスト、起動はGitHubのWindows機で確認
+- [ ] Windowsの実機で、日本語の入力、ログイン、送信を確認する

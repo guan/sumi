@@ -6,7 +6,7 @@ Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge
 You can list, add, edit, complete and reopen todos, and move them between Inbox and Open. Every change goes straight to GitHub: adding creates an issue with the `inbox` label, moving to Open removes that label, and completing closes the issue.
 A todo that could not be sent is marked 未送信 (unsent) and kept on disk until you resend it.
 The last list is cached on disk (titles and labels, not bodies), so it appears immediately at startup and stays readable while GitHub is unreachable.
-On the first run you choose the repository that holds your todos, and Cmd-, changes it later. The `SUMI_REPO` environment variable (`owner/name`) overrides that choice.
+On the first run you choose the repository that holds your todos, and Cmd-, (Ctrl-, on Windows) changes it later. The `SUMI_REPO` environment variable (`owner/name`) overrides that choice.
 See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design decisions.
 
 ## Running on a Mac
@@ -77,7 +77,15 @@ On a Mac, build `sumi.app` and copy it to Applications:
 
 The script also makes a zip for releases. The app is not notarized by Apple, so macOS blocks a downloaded copy at first: open it once, then allow it in System Settings > Privacy & Security.
 
-The icon is drawn by `assets/icon.swift`.
+On Windows, build `target/sumi-<version>-windows-x64.zip`, which holds a single `sumi.exe`. This needs Rust with the Visual Studio C++ build tools:
+
+```powershell
+./scripts/bundle-windows.ps1
+```
+
+The exe is not signed, so Windows may warn about a downloaded copy: choose More info, then Run anyway.
+
+The icon is drawn by `assets/icon.swift`. `assets/sumi.ico` holds the same drawing for Windows.
 
 ## Website
 
@@ -103,5 +111,4 @@ On a Mac, the `gpui-kit` driver can operate the real window and take screenshots
 printf 'wait 5000\nscreenshot /tmp/sumi.png\nquit\n' | GPUI_KIT_DRIVER=stdin cargo run --features gpui-kit/driver
 ```
 
-To check the Mac build in CI, run the `check` workflow manually from GitHub Actions.
-It does not run automatically because private repositories consume the Actions quota.
+To check both systems in CI, run the `check` workflow manually from GitHub Actions. It also uploads the Windows zip for a release.
