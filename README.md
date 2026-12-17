@@ -6,7 +6,7 @@ Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge
 You can list, add, edit, complete and reopen todos, and move them between Inbox and Open. Every change goes straight to GitHub: adding creates an issue with the `inbox` label, moving to Open removes that label, and completing closes the issue.
 A todo that could not be sent is marked 未送信 (unsent) and kept on disk until you resend it.
 The last list is cached on disk (titles and labels, not bodies), so it appears immediately at startup and stays readable while GitHub is unreachable.
-It uses `guan/todos` by default. Set the `SUMI_REPO` environment variable (`owner/name`) to use another repository.
+On the first run you choose the repository that holds your todos, and Cmd-, changes it later. The `SUMI_REPO` environment variable (`owner/name`) overrides that choice.
 See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design decisions.
 
 ## Running on a Mac
@@ -44,6 +44,7 @@ The first build takes a while because it compiles every dependency. Later builds
 - [ ] `x` or a click on the circle completes a todo, and reopens it in the 完了 view
 - [ ] `m` moves a todo from Inbox to Open, and back
 - [ ] Without a login, the guide appears, and the list follows after logging in with the browser or `gh auth login`
+- [ ] The first run asks for a repository, warns about public ones, and remembers the choice. Cmd-, changes it
 - [ ] `e` edits the title in place (`Enter` saves, `Esc` cancels), including through the IME, and `o` opens the issue in the browser
 - [ ] An added todo appears in the Inbox, and `#dev` becomes a label if the repository has it
 - [ ] With the network off, an added todo is marked 未送信, survives a restart, and can be resent with `Enter` or edited with `e`
@@ -61,7 +62,7 @@ The app uses the first of these that it finds:
 2. A login with the browser, kept in the OS keychain
 3. The GitHub CLI (`gh auth token`)
 
-Logging in with the browser uses the `sumi-todo` GitHub App, which can only read and write issues in the repositories it is installed on. The app is private to its owner. To use your own:
+Logging in with the browser uses the `sumi-todo` GitHub App, which can only read and write issues in the repositories it is installed on. To use your own app instead:
 
 1. Open the [prefilled registration form](https://github.com/settings/apps/new?name=my-sumi&url=https://github.com/guan/sumi&public=false&webhook_active=false&issues=write), check **Enable Device Flow**, and create the app. No client secret is needed
 2. Put the client ID and the app's name in its URL (`github.com/apps/<name>`) in `CLIENT_ID` and `APP_SLUG` in `src/auth.rs`. Neither is secret

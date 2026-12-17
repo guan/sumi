@@ -147,16 +147,4 @@
     if (!demo.contains(event.relatedTarget)) requestAnimationFrame(render);
   });
   render();
-
-  for (const button of document.querySelectorAll(".cmd button")) {
-    button.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(button.previousElementSibling.textContent);
-        button.textContent = "Copied";
-      } catch {
-        button.textContent = "Copy failed";
-      }
-      setTimeout(() => { button.textContent = "Copy"; }, 1600);
-    };
-  }
 })();

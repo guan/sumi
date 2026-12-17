@@ -11,7 +11,6 @@ use crate::{
     drafts::Draft,
 };
 
-const DEFAULT_REPO: &str = "guan/todos";
 const PER_PAGE: usize = 100;
 const API: &str = "https://api.github.com";
 const UNCONFIRMED: &str = "GitHubで変更されたことを確認できませんでした";
@@ -135,15 +134,17 @@ pub fn issue_url(repo: &str, number: u64) -> String {
     format!("https://github.com/{repo}/issues/{number}")
 }
 
-/// The target repository. Override it with `SUMI_REPO` (`owner/name`).
-pub fn repo_from_env() -> Result<String, String> {
+/// The repository in `SUMI_REPO`, which overrides the one chosen in the app.
+pub fn repo_from_env() -> Result<Option<String>, String> {
     match std::env::var("SUMI_REPO") {
-        Ok(repo) if !repo.trim().is_empty() => parse_repo(repo.trim()),
-        _ => Ok(DEFAULT_REPO.into()),
+        Ok(repo) if !repo.trim().is_empty() => parse_repo(repo.trim())
+            .map(Some)
+            .ok_or_else(|| "SUMI_REPO は owner/name の形で指定してください".into()),
+        _ => Ok(None),
     }
 }
 
-fn parse_repo(repo: &str) -> Result<String, String> {
+pub fn parse_repo(repo: &str) -> Option<String> {
     let valid = |part: &str| {
         !matches!(part, "" | "." | "..")
             && part
@@ -151,8 +152,8 @@ fn parse_repo(repo: &str) -> Result<String, String> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     match repo.split_once('/') {
-        Some((owner, name)) if valid(owner) && valid(name) => Ok(repo.into()),
-        _ => Err("SUMI_REPO は owner/name の形で指定してください".into()),
+        Some((owner, name)) if valid(owner) && valid(name) => Some(repo.into()),
+        _ => None,
     }
 }
 
@@ -178,6 +179,96 @@ pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, LoadError> {
     issues.extend(closed);
 
     Ok(tidy(issues))
+}
+
+/// A repository that can hold todos.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Repo {
+    pub full_name: String,
+    pub private: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default = "yes")]
+    has_issues: bool,
+    #[serde(default)]
+    permissions: Permissions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+struct Permissions {
+    push: bool,
+}
+
+impl Default for Permissions {
+    fn default() -> Self {
+        Self { push: true }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Enough to choose from. Other repositories can still be typed in.
+const REPO_PAGES: usize = 5;
+
+/// Repositories this login can write to, with likely ones first.
+pub fn fetch_repos() -> Result<(Vec<Repo>, Source), LoadError> {
+    let (token, source) = auth::token()?;
+    fetch_repos_with(API, &token, source).map(|repos| (repos, source))
+}
+
+fn fetch_repos_with(api: &str, token: &str, source: Source) -> Result<Vec<Repo>, LoadError> {
+    #[derive(Deserialize)]
+    struct Installations {
+        installations: Vec<Installation>,
+    }
+    #[derive(Deserialize)]
+    struct Installation {
+        id: u64,
+    }
+    #[derive(Deserialize)]
+    struct Repositories {
+        repositories: Vec<Repo>,
+    }
+
+    let agent = agent();
+    let failed = |error| load_error(&error, "リポジトリの一覧", token, source);
+    let mut repos = Vec::new();
+    if source == Source::Browser {
+        // The app sees only the repositories it was given.
+        let url = format!("{api}/user/installations?per_page={PER_PAGE}");
+        let found: Installations = get_json(&agent, &url, token).map_err(failed)?;
+        for Installation { id } in found.installations {
+            for page in 1..=REPO_PAGES {
+                let url = format!(
+                    "{api}/user/installations/{id}/repositories?per_page={PER_PAGE}&page={page}"
+                );
+                let batch: Repositories = get_json(&agent, &url, token).map_err(failed)?;
+                let last = batch.repositories.len() < PER_PAGE;
+                repos.extend(batch.repositories);
+                if last {
+                    break;
+                }
+            }
+        }
+        if repos.is_empty() {
+            return Err(LoadError::NoAccess(source));
+        }
+    } else {
+        for page in 1..=REPO_PAGES {
+            let url = format!("{api}/user/repos?sort=pushed&per_page={PER_PAGE}&page={page}");
+            let batch: Vec<Repo> = get_json(&agent, &url, token).map_err(failed)?;
+            let last = batch.len() < PER_PAGE;
+            repos.extend(batch);
+            if last {
+                break;
+            }
+        }
+    }
+    repos.retain(|repo| repo.has_issues && !repo.archived && repo.permissions.push);
+    repos.sort_by_key(|repo| !repo.full_name.to_lowercase().contains("todo"));
+    Ok(repos)
 }
 
 /// Sends only what changed, so edits made elsewhere are left alone.
@@ -505,7 +596,7 @@ pub mod tests {
     fn repo_must_be_owner_and_name() {
         assert_eq!(parse_repo("a-b/c.d_e").unwrap(), "a-b/c.d_e");
         for invalid in ["", "a", "a/", "/b", "a/b/c", "a/..", "a/b?x=1"] {
-            assert!(parse_repo(invalid).is_err(), "{invalid}");
+            assert!(parse_repo(invalid).is_none(), "{invalid}");
         }
     }
 
@@ -723,6 +814,44 @@ pub mod tests {
 
         let (api, server) = serve(&[titled("new")]);
         assert_eq!(patch_title(&api, "t", "o/r", 7, "old", "new"), Ok(()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn repos_that_cannot_hold_todos_are_left_out() {
+        let repo = |name: &str, extra: &str| {
+            format!(r#"{{"full_name": "{name}", "private": true{extra}}}"#)
+        };
+        let list = [
+            repo("o/a", ""),
+            repo("o/old", r#", "archived": true"#),
+            repo("o/off", r#", "has_issues": false"#),
+            repo("o/read", r#", "permissions": {"push": false}"#),
+            repo("o/my-Todos", r#", "permissions": {"push": true}"#),
+        ]
+        .join(",");
+        let names =
+            |repos: Vec<Repo>| -> Vec<_> { repos.into_iter().map(|repo| repo.full_name).collect() };
+
+        let (api, server) = serve(&[("200 OK", format!("[{list}]"))]);
+        let repos = fetch_repos_with(&api, "t", Source::GitHubCli).unwrap();
+        assert_eq!(names(repos), ["o/my-Todos", "o/a"]);
+        assert!(server.join().unwrap()[0].starts_with("GET /user/repos?"));
+
+        // With the browser login, only what the app was given is listed.
+        let (api, server) = serve(&[
+            ("200 OK", r#"{"installations": [{"id": 5}]}"#.into()),
+            ("200 OK", format!(r#"{{"repositories": [{list}]}}"#)),
+        ]);
+        let repos = fetch_repos_with(&api, "t", Source::Browser).unwrap();
+        assert_eq!(names(repos), ["o/my-Todos", "o/a"]);
+        assert!(server.join().unwrap()[1].starts_with("GET /user/installations/5/repositories?"));
+
+        let (api, server) = serve(&[("200 OK", r#"{"installations": []}"#.into())]);
+        assert_eq!(
+            fetch_repos_with(&api, "t", Source::Browser),
+            Err(LoadError::NoAccess(Source::Browser))
+        );
         server.join().unwrap();
     }
 }
