@@ -3,18 +3,18 @@
   const demo = document.getElementById("demo");
   const said = document.getElementById("said");
   const input = demo.querySelector("input");
-  const VIEWS = [["inbox", "Inbox"], ["open", "Open"], ["done", "完了"]];
+  const VIEWS = [["inbox", "Inbox"], ["open", "Open"], ["done", "Done"]];
   const SEAL_TIME = 650;
   const todo = (view, title, ...labels) => ({ view, title, labels, sealed: false });
   let todos = [
-    todo("inbox", "写真を整理する"),
-    todo("inbox", "ブログの下書きを仕上げる", "dev"),
-    todo("inbox", "母の誕生日プレゼントを探す"),
-    todo("open", "請求書を送る", "high-priority", "work"),
-    todo("open", "本を図書館に返す"),
-    todo("open", "自転車のブレーキを調整する", "home"),
-    todo("open", "歯医者を予約する"),
-    todo("done", "旅行の宿を取る"),
+    todo("inbox", "Sort the photos"),
+    todo("inbox", "Finish the blog draft", "dev"),
+    todo("inbox", "Find a birthday present for Mom"),
+    todo("open", "Send the invoice", "high-priority", "work"),
+    todo("open", "Return the library books"),
+    todo("open", "Adjust the bike brakes", "home"),
+    todo("open", "Book the dentist"),
+    todo("done", "Reserve a hotel for the trip"),
   ];
   let view = "inbox";
   const selected = { inbox: 0, open: 0, done: 0 };
@@ -51,7 +51,7 @@
       row.classList.toggle("past", view === "done");
       const mark = element("button");
       mark.type = "button";
-      mark.setAttribute("aria-label", `${t.title}を${view === "done" ? "再開" : "完了"}`);
+      mark.setAttribute("aria-label", `${view === "done" ? "Reopen" : "Complete"}: ${t.title}`);
       mark.append(element("i", t.sealed || view === "done" ? "seal" : hot(t) ? "ring hot" : "ring"));
       mark.onclick = (event) => { event.stopPropagation(); select(i); toggle(t); };
       row.append(mark, element("span", "", t.title));
@@ -59,11 +59,11 @@
       if (labels) row.append(element("small", "", labels));
       row.onclick = () => select(i);
       return row;
-    }) : [element("li", "empty", "ありません")]));
-    const hints = document.activeElement === input ? [["enter", "追加"], ["esc", "一覧へ"]] : [
-      ["j k", "移動"], ["x", view === "done" ? "再開" : "完了"],
-      ...(view === "done" ? [] : [["m", view === "inbox" ? "Openへ" : "Inboxへ"]]),
-      ["n", "書く"], ["1 2 3", "切替"],
+    }) : [element("li", "empty", "Nothing here")]));
+    const hints = document.activeElement === input ? [["enter", "add"], ["esc", "to list"]] : [
+      ["j k", "move"], ["x", view === "done" ? "reopen" : "done"],
+      ...(view === "done" ? [] : [["m", view === "inbox" ? "to Open" : "to Inbox"]]),
+      ["n", "write"], ["1 2 3", "switch"],
     ];
     demo.querySelector(".hints").replaceChildren(...hints.map(([key, label]) => {
       const hint = element("span");
@@ -86,11 +86,11 @@
     if (t.sealed) return;
     if (t.view === "done") {
       t.view = "open";
-      said.textContent = `${t.title}を再開しました`;
+      said.textContent = `Reopened: ${t.title}`;
       return render();
     }
     t.sealed = true;
-    said.textContent = `${t.title}を完了しました`;
+    said.textContent = `Completed: ${t.title}`;
     render();
     setTimeout(() => {
       t.sealed = false;
@@ -102,7 +102,7 @@
   function move(t) {
     if (t.sealed || t.view === "done") return;
     t.view = t.view === "inbox" ? "open" : "inbox";
-    said.textContent = `${t.title}を${t.view === "open" ? "Open" : "Inbox"}へ移しました`;
+    said.textContent = `Moved to ${t.view === "open" ? "Open" : "Inbox"}: ${t.title}`;
     render();
   }
 
@@ -116,7 +116,7 @@
     input.value = "";
     view = "inbox";
     selected.inbox = 0;
-    said.textContent = `${title}を追加しました`;
+    said.textContent = `Added: ${title}`;
     render();
   };
   demo.addEventListener("keydown", (event) => {
@@ -152,11 +152,11 @@
     button.onclick = async () => {
       try {
         await navigator.clipboard.writeText(button.previousElementSibling.textContent);
-        button.textContent = "コピーしました";
+        button.textContent = "Copied";
       } catch {
-        button.textContent = "コピーできません";
+        button.textContent = "Copy failed";
       }
-      setTimeout(() => { button.textContent = "コピー"; }, 1600);
+      setTimeout(() => { button.textContent = "Copy"; }, 1600);
     };
   }
 })();

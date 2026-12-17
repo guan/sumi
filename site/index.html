@@ -1,14 +1,14 @@
 <!DOCTYPE html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sumi | GitHubのissueを使う、Mac用のtodoアプリ</title>
-<meta name="description" content="sumiは、GitHubのissueをそのまま使うMac用の小さなtodoアプリです。1行で書いて、キーボードだけで片づけます。">
+<title>sumi | A small Mac todo app backed by GitHub issues</title>
+<meta name="description" content="sumi is a small todo app for Mac that keeps your todos as GitHub issues. Write one line, then work through the list from the keyboard.">
 <meta name="theme-color" content="#141312">
 <meta property="og:type" content="website">
 <meta property="og:title" content="sumi">
-<meta property="og:description" content="GitHubのissueをそのまま使う、Mac用の小さなtodoアプリ">
+<meta property="og:description" content="A small Mac todo app backed by GitHub issues">
 <meta property="og:url" content="https://guan.github.io/sumi/">
 <meta property="og:image" content="https://guan.github.io/sumi/icon.png">
 <link rel="icon" href="favicon.png">
@@ -17,111 +17,111 @@
 <script src="demo.js" defer></script>
 </head>
 <body>
-<a class="skip" href="#main">本文へ</a>
+<a class="skip" href="#main">Skip to content</a>
 <header>
   <div class="wrap bar">
     <a class="brand" href="#"><img src="icon.png" alt="" width="30" height="30">sumi</a>
-    <nav aria-label="ページ内">
-      <a href="#keys">操作</a>
+    <nav aria-label="On this page">
+      <a href="#keys">Keys</a>
       <a href="#inbox">Inbox</a>
-      <a href="#install">はじめ方</a>
+      <a href="#install">Get started</a>
       <a href="https://github.com/guan/sumi">GitHub</a>
     </nav>
-    <a class="button primary small" href="https://github.com/guan/sumi/releases/latest">ダウンロード</a>
+    <a class="button primary small" href="https://github.com/guan/sumi/releases/latest">Download</a>
   </div>
 </header>
 
 <main id="main">
   <section class="hero wrap">
-    <canvas id="brush" width="520" height="452" role="img" aria-label="筆で書いたチェックと、朱の印"></canvas>
-    <h1>書いて、済ませる。</h1>
-    <p class="lead">sumiは、GitHubのissueをそのまま使う<wbr>Mac用の小さなtodoアプリです。<br class="wide">1行で書いて、キーボードだけで片づけます。</p>
+    <canvas id="brush" width="520" height="452" role="img" aria-label="A check brushed in ink, with a red seal"></canvas>
+    <h1><span class="phrase">Write it down.</span> <span class="phrase">Check it off.</span></h1>
+    <p class="lead">sumi is a small todo app for Mac that keeps your todos as GitHub issues.<br class="wide"> Write one line, then work through the list from the keyboard.</p>
     <p class="actions">
-      <a class="button primary" href="https://github.com/guan/sumi/releases/latest">Mac版をダウンロード</a>
-      <a class="button" href="https://github.com/guan/sumi">GitHubで見る</a>
+      <a class="button primary" href="https://github.com/guan/sumi/releases/latest">Download for Mac</a>
+      <a class="button" href="https://github.com/guan/sumi">View on GitHub</a>
     </p>
-    <p class="note">Apple SiliconのMacに対応。無料です。</p>
+    <p class="note">Free, for Macs with Apple silicon. The interface is in Japanese for now.</p>
   </section>
 
-  <section class="wrap three" aria-label="特長">
-    <div><h2>すぐ書ける</h2><p>開いたら、もう入力欄にいます。1行書いてEnterを押すだけ。<code>#dev</code> と添えればラベルも付きます。</p></div>
-    <div><h2>待たせない</h2><p>前回の一覧をすぐに出し、操作は先に画面へ映します。送信はそのあと。Rustで書いています。</p></div>
-    <div><h2>データはGitHubに</h2><p>todoはあなたのリポジトリのissueです。専用のサーバーはありません。スマホではGitHubのアプリで見られます。</p></div>
+  <section class="wrap three" aria-label="Features">
+    <div><h2>Ready when you are</h2><p>The cursor is already in the input when the window opens. Write a line and press Enter. Add <code>#dev</code> to label it.</p></div>
+    <div><h2>No waiting</h2><p>Your last list appears at once, and every change shows on screen before it is sent. Written in Rust.</p></div>
+    <div><h2>Your data stays on GitHub</h2><p>Todos are issues in your own repository, with no other server involved. On your phone, read them in the GitHub app.</p></div>
   </section>
 
   <section class="stage" aria-labelledby="try">
     <div class="wrap">
-      <h2 id="try" class="visually-hidden">触って試す</h2>
-      <div id="demo" class="window" tabindex="0" role="group" aria-label="sumiのデモ">
+      <h2 id="try" class="visually-hidden">Try it</h2>
+      <div id="demo" class="window" tabindex="0" role="group" aria-label="Demo of sumi">
         <div class="titlebar" aria-hidden="true"><i></i><i></i><i></i><span>sumi</span></div>
-        <form class="add"><span aria-hidden="true">＋</span><input type="text" placeholder="やることを書く" aria-label="やることを書く" autocomplete="off" enterkeyhint="done"></form>
+        <form class="add"><span aria-hidden="true">＋</span><input type="text" placeholder="Write a todo" aria-label="Write a todo" autocomplete="off" enterkeyhint="done"></form>
         <div class="tabs"></div>
         <ul class="rows"></ul>
         <div class="hints" aria-hidden="true"></div>
       </div>
-      <p class="note">このまま触れます。丸を押すと完了。<kbd>j</kbd> <kbd>k</kbd> や <kbd>x</kbd> も使えます。デモなので、どこにも保存しません。</p>
+      <p class="note">Try it here. Click a circle to complete a todo, or use <kbd>j</kbd> <kbd>k</kbd> and <kbd>x</kbd>. This demo is translated from the app and saves nothing.</p>
       <p class="visually-hidden" aria-live="polite" id="said"></p>
     </div>
   </section>
 
   <section class="wrap split" id="keys">
     <div>
-      <h2><span class="phrase">手は、キーボードに</span><span class="phrase">置いたまま。</span></h2>
-      <p>移動も、完了も、題名の直しも、1つのキーで済みます。いま使えるキーは画面の下に出るので、覚えておく必要はありません。</p>
+      <h2>Keep your hands on the keyboard</h2>
+      <p>Move, complete and retitle with a single key each. The keys that work right now are listed at the bottom of the window, so there is nothing to memorize.</p>
     </div>
     <dl class="keys">
-      <div><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>上下に移動</dd></div>
-      <div><dt><kbd>x</kbd></dt><dd>完了。もう一度で再開</dd></div>
-      <div><dt><kbd>m</kbd></dt><dd>InboxとOpenの間を移す</dd></div>
-      <div><dt><kbd>e</kbd></dt><dd>題名をその場で直す</dd></div>
-      <div><dt><kbd>o</kbd></dt><dd>issueをブラウザで開く</dd></div>
-      <div><dt><kbd>n</kbd></dt><dd>新しく書く</dd></div>
-      <div><dt><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></dt><dd>Inbox、Open、完了を切り替え</dd></div>
+      <div><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move up and down</dd></div>
+      <div><dt><kbd>x</kbd></dt><dd>Complete, or reopen when done</dd></div>
+      <div><dt><kbd>m</kbd></dt><dd>Move between Inbox and Open</dd></div>
+      <div><dt><kbd>e</kbd></dt><dd>Edit the title in place</dd></div>
+      <div><dt><kbd>o</kbd></dt><dd>Open the issue in the browser</dd></div>
+      <div><dt><kbd>n</kbd></dt><dd>Write a new todo</dd></div>
+      <div><dt><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></dt><dd>Switch between Inbox, Open and Done</dd></div>
     </dl>
   </section>
 
   <section class="wrap split flip" id="inbox">
     <div>
-      <h2><span class="phrase">まずInboxへ。</span><span class="phrase">整理は、あとで。</span></h2>
-      <p>思いついたことは、すべてInboxに入ります。手が空いたら見直して、やると決めたものだけを <kbd>m</kbd> でOpenへ。</p>
-      <p><code>high-priority</code> のラベルが付いたtodoは、朱の丸でいちばん上に並びます。</p>
+      <h2>Inbox first, sort later</h2>
+      <p>Everything you write lands in the Inbox. When you have a moment, look through it and press <kbd>m</kbd> to move what you decide to do to Open.</p>
+      <p>Todos labeled <code>high-priority</code> get a red circle and stay at the top.</p>
     </div>
     <div class="flow" aria-hidden="true">
-      <p><b>Inbox</b><span><i class="ring"></i>写真を整理する</span></p>
+      <p><b>Inbox</b><span><i class="ring"></i>Sort the photos</span></p>
       <p class="arrow"><kbd>m</kbd></p>
-      <p><b>Open</b><span><i class="ring hot"></i>請求書を送る</span><span><i class="ring"></i>写真を整理する</span></p>
+      <p><b>Open</b><span><i class="ring hot"></i>Send the invoice</span><span><i class="ring"></i>Sort the photos</span></p>
       <p class="arrow"><kbd>x</kbd></p>
-      <p><b>完了</b><span class="done"><i class="seal"></i>写真を整理する</span></p>
+      <p><b>Done</b><span class="done"><i class="seal"></i>Sort the photos</span></p>
     </div>
   </section>
 
   <section class="wrap split">
     <div>
-      <h2><span class="phrase">書いたものは、</span><span class="phrase">なくさない。</span></h2>
-      <p>電波が切れて送れなかったtodoは「未送信」として残り、アプリを閉じても消えません。つながったら <kbd>Enter</kbd> で送り直せます。</p>
-      <p>題名がほかの端末で変わっていたら、上書きせずに知らせます。</p>
+      <h2>What you write is never lost</h2>
+      <p>If a todo cannot be sent, it stays in the list marked as unsent, even after you quit. Press <kbd>Enter</kbd> to send it again once you are back online.</p>
+      <p>If a title was changed on another device, sumi tells you instead of overwriting it.</p>
     </div>
-    <div class="unsent" aria-hidden="true"><i class="ring dash"></i><span>帰りに牛乳を買う</span><em>未送信</em></div>
+    <div class="unsent" aria-hidden="true"><i class="ring dash"></i><span>Buy milk on the way home</span><em>Unsent</em></div>
   </section>
 
   <section class="wrap install" id="install">
-    <h2>はじめ方</h2>
+    <h2>Get started</h2>
     <ol>
       <li>
-        <h3>アプリを入れる</h3>
-        <p><a href="https://github.com/guan/sumi/releases/latest">最新版のzip</a>を開き、<code>sumi.app</code> をアプリケーションに移します。</p>
-        <p class="sub">Appleの公証を受けていないため、初回は開けません。一度開いてから、「システム設定 &gt; プライバシーとセキュリティ」で許可してください。</p>
+        <h3>Install the app</h3>
+        <p>Unzip the <a href="https://github.com/guan/sumi/releases/latest">latest release</a> and move <code>sumi.app</code> to Applications.</p>
+        <p class="sub">The app is not notarized by Apple, so macOS blocks it the first time. Open it once, then allow it in System Settings &gt; Privacy &amp; Security.</p>
       </li>
       <li>
-        <h3>GitHubにログインする</h3>
-        <p><a href="https://cli.github.com/">GitHub CLI</a>でログインします。</p>
-        <div class="cmd"><code>gh auth login</code><button type="button">コピー</button></div>
+        <h3>Log in to GitHub</h3>
+        <p>Use the <a href="https://cli.github.com/">GitHub CLI</a>.</p>
+        <div class="cmd"><code>gh auth login</code><button type="button">Copy</button></div>
       </li>
       <li>
-        <h3>todoを置くリポジトリを選んで開く</h3>
-        <p>自分のリポジトリを指定して開きます。<code>you/todos</code> は置き換えてください。</p>
-        <div class="cmd"><code>open --env SUMI_REPO=you/todos /Applications/sumi.app</code><button type="button">コピー</button></div>
-        <p class="sub">人に見られたくないtodoは、非公開のリポジトリに置いてください。</p>
+        <h3>Open it with your repository</h3>
+        <p>Replace <code>you/todos</code> with the repository that should hold your todos.</p>
+        <div class="cmd"><code>open --env SUMI_REPO=you/todos /Applications/sumi.app</code><button type="button">Copy</button></div>
+        <p class="sub">Use a private repository unless everyone may read your todos.</p>
       </li>
     </ol>
   </section>
@@ -129,9 +129,9 @@
 
 <footer>
   <div class="wrap">
-    <span>sumi。名前は「済み」と「墨」から。</span>
-    <a href="https://github.com/guan/sumi/releases">更新履歴</a>
-    <a href="https://github.com/guan/sumi/issues">不具合を知らせる</a>
+    <span><i>Sumi</i> means both “done” and “ink” in Japanese.</span>
+    <a href="https://github.com/guan/sumi/releases">Releases</a>
+    <a href="https://github.com/guan/sumi/issues">Report a problem</a>
   </div>
 </footer>
 </body>
