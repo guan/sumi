@@ -1,13 +1,31 @@
-# sumi
+# Sumi
 
-A fast, personal todo app backed by GitHub issues. The name comes from the Japanese 済み (*sumi*, "done").
+A small, fast todo app for Mac and Windows, backed by GitHub issues. The name comes from the Japanese 済み (*sumi*, "done") and 墨 (*sumi*, "ink").
 Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
+[Website](https://guan.github.io/sumi/) · [Download](https://github.com/guan/sumi/releases/latest)
+
 You can list, add, edit, complete and reopen todos, and move them between Inbox and Open. Every change goes straight to GitHub: adding creates an issue with the `inbox` label, moving to Open removes that label, and completing closes the issue.
-A todo that could not be sent is marked 未送信 (unsent) and kept on disk until you resend it.
+A todo that could not be sent is marked as unsent and kept on disk until you resend it.
 The last list is cached on disk (titles and labels, not bodies), so it appears immediately at startup and stays readable while GitHub is unreachable.
 On the first run you choose the repository that holds your todos, and Cmd-, (Ctrl-, on Windows) changes it later. The `SUMI_REPO` environment variable (`owner/name`) overrides that choice.
 See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design decisions.
+
+## Install with Cargo
+
+With [Rust](https://rustup.rs/), you can build Sumi yourself. Your system does not warn about an app built this way, unlike the [downloads](https://github.com/guan/sumi/releases/latest), which are not signed with a paid certificate:
+
+```bash
+cargo install --locked --git https://github.com/guan/sumi
+```
+
+Then run `sumi`. This needs the Command Line Tools on a Mac, or the Visual Studio C++ build tools on Windows.
+
+## Languages
+
+Sumi is in English and Japanese, and follows the language set in the OS. On a Mac you can also set it for Sumi alone in System Settings > General > Language & Region > Applications. The `SUMI_LANG` environment variable (`en` or `ja`) overrides both.
+
+To add a language, add its texts to `locales/app.yml`, its code to `LANGUAGES` in `src/language.rs`, and, for the Mac, `CFBundleLocalizations` in `scripts/bundle-mac.sh`. The tests check that nothing is missing.
 
 ## Running on a Mac
 
@@ -37,17 +55,17 @@ The first build takes a while because it compiles every dependency. Later builds
 
 ### 3. What to check
 
-- [ ] A window titled "sumi" opens
-- [ ] Issues appear under Inbox / Open / 完了 (done), and the reload button fetches them again
+- [ ] A window titled "Sumi" opens, in the language set in the OS
+- [ ] Issues appear under Inbox / Open / Done, and the reload button fetches them again
 - [ ] From the second start on, the previous list appears immediately and is then updated
 - [ ] `Esc` moves to the list, `j` / `k` move the selection, `1` / `2` / `3` switch views, and `n` returns to the input
-- [ ] `x` or a click on the circle completes a todo, and reopens it in the 完了 view
+- [ ] `x` or a click on the circle completes a todo, and reopens it in the Done view
 - [ ] `m` moves a todo from Inbox to Open, and back
 - [ ] Without a login, the guide appears, and the list follows after logging in with the browser or `gh auth login`
 - [ ] The first run asks for a repository, warns about public ones, and remembers the choice. Cmd-, changes it
 - [ ] `e` edits the title in place (`Enter` saves, `Esc` cancels), including through the IME, and `o` opens the issue in the browser
 - [ ] An added todo appears in the Inbox, and `#dev` becomes a label if the repository has it
-- [ ] With the network off, an added todo is marked 未送信, survives a restart, and can be resent with `Enter` or edited with `e`
+- [ ] With the network off, an added todo is marked as unsent, survives a restart, and can be resent with `Enter` or edited with `e`
 - [ ] The colors follow the system light / dark appearance
 - [ ] Japanese text can be entered through the IME
 - [ ] The Enter that confirms an IME conversion does not add the todo; the next Enter does
@@ -69,15 +87,15 @@ Logging in with the browser uses the `sumi-todo` GitHub App, which can only read
 
 ## Install as an app
 
-On a Mac, build `sumi.app` and copy it to Applications:
+On a Mac, build `Sumi.app` and copy it to Applications:
 
 ```bash
-./scripts/bundle-mac.sh && cp -R target/sumi.app /Applications/
+./scripts/bundle-mac.sh && cp -R target/Sumi.app /Applications/
 ```
 
 The script also makes a zip for releases. The app is not notarized by Apple, so macOS blocks a downloaded copy at first: open it once, then allow it in System Settings > Privacy & Security.
 
-On Windows, build `target/sumi-<version>-windows-x64.zip`, which holds a single `sumi.exe`. This needs Rust with the Visual Studio C++ build tools:
+On Windows, build `target/Sumi-<version>-windows-x64.zip`. This needs Python, and Rust with the Visual Studio C++ build tools:
 
 ```powershell
 ./scripts/bundle-windows.ps1
@@ -112,3 +130,7 @@ printf 'wait 5000\nscreenshot /tmp/sumi.png\nquit\n' | GPUI_KIT_DRIVER=stdin car
 ```
 
 To check both systems in CI, run the `check` workflow manually from GitHub Actions. It also uploads the Windows zip for a release.
+
+## License
+
+[MIT](LICENSE). The downloads include the licenses of the software that Sumi uses.

@@ -4,10 +4,20 @@
 // gpui-kit macros refer to `gpui::`, so provide an alias.
 extern crate gpui_kit as gpui;
 
+rust_i18n::i18n!("locales", fallback = "en");
+
+/// Text in the current language, from `locales/app.yml`.
+macro_rules! tr {
+    ($($args:tt)*) => {
+        rust_i18n::t!($($args)*).into_owned()
+    };
+}
+
 mod auth;
 mod drafts;
 mod github;
 mod guide;
+mod language;
 mod palette;
 mod pending;
 mod storage;
@@ -179,11 +189,11 @@ impl View {
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            Self::Inbox => "Inbox",
-            Self::Open => "Open",
-            Self::Done => "完了",
+            Self::Inbox => "Inbox".into(),
+            Self::Open => "Open".into(),
+            Self::Done => tr!("view.done"),
         }
     }
 }
@@ -323,7 +333,7 @@ struct Sumi {
 
 impl Sumi {
     fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("やることを書く"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("add.placeholder")));
         Theme::sync_system_appearance(Some(window), cx);
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
@@ -340,7 +350,7 @@ impl Sumi {
                 window.focus(&this.list_focus, cx);
             }
         });
-        let repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("名前で絞り込む"));
+        let repo_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("choose.filter")));
         let repo_enter =
             cx.subscribe_in(&repo_input, window, |this, _, event, _, cx| match event {
                 InputEvent::PressEnter { .. } => this.choose(cx),
@@ -462,12 +472,12 @@ impl Sumi {
             LoadError::SignedOut { refused } => {
                 self.block(Guide::Start);
                 if refused {
-                    "GitHubへのログインが無効になりました".to_string()
+                    tr!("error.login_expired")
                 } else if self.guide.is_some() {
                     // The guide says so itself.
                     String::new()
                 } else {
-                    "GitHubにログインしていません".to_string()
+                    tr!("error.signed_out")
                 }
             }
             LoadError::NoAccess(source) => {
@@ -475,7 +485,7 @@ impl Sumi {
                 if self.guide.is_some() {
                     String::new()
                 } else {
-                    "リポジトリが見つからないか、権限がありません".to_string()
+                    tr!("error.no_access")
                 }
             }
             LoadError::Failed(error) => {
@@ -491,7 +501,7 @@ impl Sumi {
             return;
         }
         if self.cached && self.guide.is_none() {
-            message.push_str("。前回の一覧を表示しています");
+            message.push_str(&tr!("error.showing_cache"));
         }
         self.error = (!message.is_empty()).then(|| message.into());
     }
@@ -550,8 +560,7 @@ impl Sumi {
         let number = Some(editing.number);
         if !self.rows(self.view).iter().any(|row| row.number == number) {
             let text = self.title_input.read(cx).value();
-            self.error =
-                Some(format!("ほかで移動されたため、「{text}」への変更をやめました").into());
+            self.error = Some(tr!("error.edit_dropped", text = text).into());
             self.editing = None;
             cx.notify();
         }
@@ -611,8 +620,8 @@ impl Sumi {
             return;
         };
         let (state, name) = match issue.state {
-            State::Open => (State::Closed, "完了に"),
-            State::Closed => (State::Open, "再開"),
+            State::Open => (State::Closed, "error.complete"),
+            State::Closed => (State::Open, "error.reopen"),
         };
         let undo = Edit::State(issue.state);
         self.apply(number, Edit::State(state), undo, name, window, cx);
@@ -630,9 +639,9 @@ impl Sumi {
         };
         let inbox = issue.has_label(INBOX_LABEL);
         let name = if inbox {
-            "Openへ移動"
+            "error.to_open"
         } else {
-            "Inboxへ移動"
+            "error.to_inbox"
         };
         let number = issue.number;
         self.apply(
@@ -651,7 +660,7 @@ impl Sumi {
         number: u64,
         edit: Edit,
         undo: Edit,
-        name: &'static str,
+        failure: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -709,8 +718,7 @@ impl Sumi {
                     Ok(()) => {}
                     Err(EditError::Failed(error)) => {
                         this.edit_issue(number, &undo);
-                        this.error =
-                            Some(format!("「{title}」を{name}できませんでした。{error}").into());
+                        this.error = Some(tr!(failure, title = title, error = error).into());
                         if let Edit::Title { from, to } = edit {
                             this.reopen_title(number, from, to, window, cx);
                         }
@@ -722,12 +730,8 @@ impl Sumi {
                                 to: latest.clone(),
                             };
                             this.edit_issue(number, &undo);
-                            this.error = Some(
-                                format!(
-                                    "ほかで「{latest}」に変更されていたため、「{to}」にしませんでした"
-                                )
-                                .into(),
-                            );
+                            this.error =
+                                Some(tr!("error.title_changed", latest = latest, to = to).into());
                             this.reopen_title(number, latest, to, window, cx);
                         }
                     }
@@ -803,7 +807,7 @@ impl Sumi {
             to: original.clone(),
         };
         let edit = Edit::Title { from: original, to };
-        self.apply(number, edit, undo, "変更", window, cx);
+        self.apply(number, edit, undo, "error.rename", window, cx);
     }
 
     fn cancel_title(&mut self, _: &CancelEdit, window: &mut Window, cx: &mut Context<Self>) {
@@ -911,7 +915,7 @@ impl Sumi {
     fn tab_label(&self, view: View) -> String {
         // Only recent done issues are fetched, so a count would be misleading.
         if self.issues.is_none() || view == View::Done {
-            view.name().into()
+            view.name()
         } else {
             format!("{} {}", view.name(), self.issues_in(view).count())
         }
@@ -962,11 +966,8 @@ impl Sumi {
                             draft.sending = false;
                             draft.maybe_sent = error.maybe_sent;
                             this.error = Some(
-                                format!(
-                                    "「{}」を送信できませんでした。{}",
-                                    draft.text, error.message
-                                )
-                                .into(),
+                                tr!("error.unsent", title = draft.text, error = error.message)
+                                    .into(),
                             );
                         }
                         this.save_drafts();
@@ -1018,8 +1019,7 @@ impl Sumi {
             .as_deref()
             .is_some_and(|dir| drafts::save(dir, &self.drafts).is_ok());
         if !saved && !self.drafts.is_empty() {
-            self.error =
-                Some("未送信のtodoを保存できません。送信が終わるまで閉じないでください".into());
+            self.error = Some(tr!("error.drafts_unsaved").into());
         }
     }
 
@@ -1042,10 +1042,9 @@ impl Sumi {
         };
         let (id, text) = (draft.id, draft.text.clone());
         if draft.maybe_sent {
-            self.error =
-                Some("GitHubに届いている可能性があります。先に再送で確かめてください".into());
+            self.error = Some(tr!("error.maybe_sent").into());
         } else if !self.input.read(cx).value().is_empty() {
-            self.error = Some("入力欄に書きかけがあるため戻せません".into());
+            self.error = Some(tr!("error.input_in_use").into());
         } else {
             self.keeping_selection(|this| this.drafts.retain(|draft| draft.id != id));
             self.error = None;
@@ -1107,7 +1106,7 @@ fn render_seal(color: Hsla, colors: Palette) -> Div {
         )
 }
 
-fn render_hint(keys: &'static str, label: &'static str, colors: Palette) -> impl IntoElement {
+fn render_hint(keys: &'static str, label: String, colors: Palette) -> impl IntoElement {
     div()
         .flex()
         .gap_1()
@@ -1117,50 +1116,30 @@ fn render_hint(keys: &'static str, label: &'static str, colors: Palette) -> impl
 
 impl Sumi {
     /// The keys that work right now.
-    fn hints(&self, in_list: bool) -> &'static [(&'static str, &'static str)] {
+    fn hints(&self, in_list: bool) -> Vec<(&'static str, String)> {
         if self.editing.is_some() {
-            return &[("enter", "保存"), ("esc", "やめる")];
+            return vec![("enter", tr!("hint.save")), ("esc", tr!("hint.cancel"))];
         }
         if !in_list {
-            return &[("enter", "追加"), ("esc", "一覧へ")];
+            return vec![("enter", tr!("hint.add")), ("esc", tr!("hint.to_list"))];
         }
+        let mut hints = vec![("j k", tr!("hint.move"))];
         if self.selected_draft().is_some() {
-            return &[
-                ("j k", "移動"),
-                ("enter", "再送"),
-                ("e", "書き直す"),
-                ("n", "書く"),
-                ("1 2 3", "切替"),
-            ];
+            hints.extend([("enter", tr!("hint.resend")), ("e", tr!("hint.rewrite"))]);
+        } else {
+            match self.view {
+                View::Inbox => {
+                    hints.extend([("x", tr!("hint.done")), ("m", tr!("hint.to_open"))]);
+                }
+                View::Open => {
+                    hints.extend([("x", tr!("hint.done")), ("m", tr!("hint.to_inbox"))]);
+                }
+                View::Done => hints.push(("x", tr!("hint.reopen"))),
+            }
+            hints.extend([("e", tr!("hint.edit")), ("o", tr!("hint.open"))]);
         }
-        match self.view {
-            View::Inbox => &[
-                ("j k", "移動"),
-                ("x", "完了"),
-                ("m", "Openへ"),
-                ("e", "編集"),
-                ("o", "開く"),
-                ("n", "書く"),
-                ("1 2 3", "切替"),
-            ],
-            View::Open => &[
-                ("j k", "移動"),
-                ("x", "完了"),
-                ("m", "Inboxへ"),
-                ("e", "編集"),
-                ("o", "開く"),
-                ("n", "書く"),
-                ("1 2 3", "切替"),
-            ],
-            View::Done => &[
-                ("j k", "移動"),
-                ("x", "再開"),
-                ("e", "編集"),
-                ("o", "開く"),
-                ("n", "書く"),
-                ("1 2 3", "切替"),
-            ],
-        }
+        hints.extend([("n", tr!("hint.write")), ("1 2 3", tr!("hint.switch"))]);
+        hints
     }
 
     fn is_editing(&self, number: Option<u64>) -> bool {
@@ -1286,7 +1265,7 @@ impl Sumi {
                         .flex_none()
                         .text_size(px(12.))
                         .text_color(colors.vermilion)
-                        .child("未送信 · 再送"),
+                        .child(tr!("list.unsent")),
                 )
             })
             .when(!editing, |row| {
@@ -1325,9 +1304,9 @@ impl Render for Sumi {
         let rows = self.rows(self.view);
         let placeholder = rows.is_empty().then(|| {
             let text = match (&self.issues, self.loading) {
-                (Some(_), _) => "ありません",
-                (None, true) => "読み込み中…",
-                (None, false) => "まだ読み込めていません",
+                (Some(_), _) => tr!("list.empty"),
+                (None, true) => tr!("list.loading"),
+                (None, false) => tr!("list.unavailable"),
             };
             div().p(px(10.)).text_color(colors.muted).child(text)
         });
@@ -1396,7 +1375,7 @@ impl Render for Sumi {
                             .ghost()
                             .small()
                             .icon(Icon::new(AppIcon(RELOAD)).text_color(colors.muted))
-                            .tooltip("再読み込み")
+                            .tooltip(tr!("list.reload"))
                             .loading(self.loading)
                             .disabled(self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
@@ -1417,8 +1396,8 @@ impl Render for Sumi {
             )
             .children(self.blocked.as_ref().map(|guide| {
                 let label = match guide {
-                    Guide::NoAccess(_) => "直し方を見る",
-                    _ => "ログインする",
+                    Guide::NoAccess(_) => tr!("list.how_to_fix"),
+                    _ => tr!("list.log_in"),
                 };
                 div().px(px(20.)).pb_2().flex().child(
                     Button::new("show-guide")
@@ -1430,7 +1409,7 @@ impl Render for Sumi {
             }))
             .child(
                 div()
-                    .id(self.view.name())
+                    .id(("list", self.view as usize))
                     // While editing, keys like `j` are text.
                     .when(self.editing.is_none(), |list| {
                         list.key_context(LIST_CONTEXT)
@@ -1475,7 +1454,7 @@ impl Render for Sumi {
                     .text_color(colors.muted)
                     .children(
                         self.hints(selected.is_some())
-                            .iter()
+                            .into_iter()
                             .map(|(keys, label)| render_hint(keys, label, colors)),
                     ),
             )
@@ -1488,13 +1467,14 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            rust_i18n::set_locale(language::current());
             bind_keys(cx);
             cx.bind_keys([KeyBinding::new(QUIT_KEY, Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus([Menu::new("sumi").items([
-                MenuItem::action("リポジトリを変える…", ChangeRepo),
+            cx.set_menus([Menu::new("Sumi").items([
+                MenuItem::action(tr!("menu.change_repo"), ChangeRepo),
                 MenuItem::separator(),
-                MenuItem::action("sumiを終了", Quit),
+                MenuItem::action(tr!("menu.quit"), Quit),
             ])]);
 
             // On macOS the app outlives its last window, so quit explicitly.
@@ -1508,7 +1488,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(640.)), cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("sumi".into()),
+                    title: Some("Sumi".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2012,7 +1992,7 @@ mod tests {
         cx.run_until_parked();
         sumi.read_with(cx, |sumi, _| {
             assert_eq!(numbers(sumi, View::Inbox), [3]);
-            assert!(sumi.error.as_ref().unwrap().contains("Openへ移動"));
+            assert!(sumi.error.as_ref().unwrap().contains("to Open"));
             assert!(sumi.changes.is_empty());
         });
     }
@@ -2055,7 +2035,7 @@ mod tests {
         sumi.read_with(cx, |sumi, _| {
             assert_eq!(numbers(sumi, View::Inbox), [3]);
             let error = sumi.error.as_ref().unwrap();
-            assert!(error.contains("失敗") && error.contains("前回の一覧"));
+            assert!(error.contains("失敗") && error.contains("previous list"));
         });
         std::fs::remove_dir_all(dir).unwrap();
     }

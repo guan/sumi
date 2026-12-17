@@ -122,10 +122,7 @@ impl Sumi {
             return;
         }
         if self.backend.pinned {
-            self.error = Some(
-                "リポジトリは SUMI_REPO で指定されています。変えるには、外して起動し直してください"
-                    .into(),
-            );
+            self.error = Some(tr!("error.repo_pinned").into());
             cx.notify();
             return;
         }
@@ -182,7 +179,7 @@ impl Sumi {
         // Results that arrive later would be mixed into the other repository.
         let changing = |change: &crate::Change| change.sending || change.sealing;
         if self.drafts.iter().any(|draft| draft.sending) || self.changes.values().any(changing) {
-            self.error = Some("送信が終わってから、もう一度選んでください".into());
+            self.error = Some(tr!("error.still_sending").into());
             return;
         }
         let saved = (self.backend.remember)(&repo);
@@ -333,7 +330,7 @@ impl Sumi {
     ) -> impl IntoElement + use<> {
         let repo = self.backend.repo.as_deref();
         let browser = self.backend.login.available;
-        let title = |text: &'static str| {
+        let title = |text: String| {
             div()
                 .text_size(px(20.))
                 .line_height(px(28.))
@@ -345,12 +342,10 @@ impl Sumi {
 
         let page = match guide {
             Guide::Start => page
-                .child(title("sumi へようこそ"))
+                .child(title(tr!("guide.start.title")))
                 .child(muted(match repo {
-                    Some(repo) => format!(
-                        "todoは、GitHubの {repo} にissueとして保存します。はじめに、GitHubにログインしてください。"
-                    ),
-                    None => "todoは、あなたのGitHubのリポジトリにissueとして保存します。はじめに、GitHubにログインしてください。".into(),
+                    Some(repo) => tr!("guide.start.body_repo", repo = repo),
+                    None => tr!("guide.start.body"),
                 }))
                 .when(browser, |page| {
                     page.child(
@@ -358,20 +353,17 @@ impl Sumi {
                             .primary()
                             .large()
                             .mt_2()
-                            .label("ブラウザでログイン")
+                            .label(tr!("guide.browser_login"))
                             .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
                     )
                 })
                 .child(self.render_gh(browser, colors, cx)),
             Guide::Starting => page
-                .child(title("ログインの準備をしています"))
-                .child(muted("GitHubに接続しています…".into())),
+                .child(title(tr!("guide.starting.title")))
+                .child(muted(tr!("guide.starting.body"))),
             Guide::Waiting(code) => page
-                .child(title("ブラウザでコードを入力"))
-                .child(muted(
-                    "開いたGitHubのページに、このコードを貼り付けて承認してください。コードはコピー済みです。"
-                        .into(),
-                ))
+                .child(title(tr!("guide.waiting.title")))
+                .child(muted(tr!("guide.waiting.body")))
                 .child(
                     div()
                         .my_2()
@@ -391,41 +383,41 @@ impl Sumi {
                         .child(
                             Button::new("open-github")
                                 .primary()
-                                .label("ページを開き直す")
+                                .label(tr!("guide.reopen_page"))
                                 .on_click(|_, _, cx| cx.open_url(&auth::device_url())),
                         )
                         .child({
                             let code = code.to_string();
                             Button::new("copy-code")
                                 .outline()
-                                .label("コードをコピー")
+                                .label(tr!("guide.copy_code"))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
                                 })
                         }),
                 )
-                .child(muted("承認されると、自動で先へ進みます…".into())),
+                .child(muted(tr!("guide.waiting.next"))),
             Guide::Checking => page
-                .child(title("もうすぐ始められます"))
-                .child(muted("読み込んでいます…".into())),
-            Guide::Choose => page.child(title("todoを置くリポジトリ")).child(self.render_choices(colors, cx)),
+                .child(title(tr!("guide.checking.title")))
+                .child(muted(tr!("guide.checking.body"))),
+            Guide::Choose => page
+                .child(title(tr!("choose.title")))
+                .child(self.render_choices(colors, cx)),
             Guide::NoAccess(Source::Browser) => page
-                .child(title("あと少しです"))
+                .child(title(tr!("guide.access.title")))
                 .child(muted(match repo {
-                    Some(repo) => format!(
-                        "ログインできました。次に、sumiが {repo} を使えるようにしてください。GitHubのページで「Only select repositories」を選び、{repo} を指定します。"
-                    ),
-                    None => "ログインできました。次に、todoを置くリポジトリを、sumiが使えるようにしてください。GitHubのページで「Only select repositories」を選んで指定します。".into(),
+                    Some(repo) => tr!("guide.access.body_repo", repo = repo),
+                    None => tr!("guide.access.body"),
                 }))
                 .child(
                     Button::new("give-access")
                         .primary()
                         .large()
                         .mt_2()
-                        .label("GitHubで許可する")
+                        .label(tr!("guide.give_access"))
                         .on_click(|_, _, cx| cx.open_url(&auth::install_url())),
                 )
-                .child(muted("許可して戻ると、自動で先へ進みます。".into()))
+                .child(muted(tr!("guide.access.next")))
                 .child(
                     div()
                         .flex()
@@ -436,7 +428,7 @@ impl Sumi {
                             Button::new("check-again")
                                 .ghost()
                                 .small()
-                                .label("もう一度確認")
+                                .label(tr!("guide.check_again"))
                                 .loading(self.loading)
                                 .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
                         )
@@ -444,21 +436,21 @@ impl Sumi {
                             Button::new("log-in-again")
                                 .ghost()
                                 .small()
-                                .label("別のアカウントでログイン")
+                                .label(tr!("guide.other_account"))
                                 .on_click(cx.listener(|this, _, _, cx| this.log_in_again(cx))),
                         ),
                 ),
             Guide::NoAccess(_) => page
-                .child(title("リポジトリが見つかりません"))
-                .child(muted(format!(
-                    "ログインはできていますが、{} が見つからないか、見る権限がありません。",
-                    repo.unwrap_or("リポジトリ")
+                .child(title(tr!("guide.missing.title")))
+                .child(muted(tr!(
+                    "guide.missing.body",
+                    repo = repo.unwrap_or_default()
                 )))
                 .child(
                     Button::new("check-again")
                         .primary()
                         .mt_2()
-                        .label("もう一度確認")
+                        .label(tr!("guide.check_again"))
                         .loading(self.loading)
                         .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
                 )
@@ -468,7 +460,7 @@ impl Sumi {
                         Button::new("browser-login")
                             .ghost()
                             .small()
-                            .label("ブラウザでログインし直す")
+                            .label(tr!("guide.login_again"))
                             .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
                     )
                 }),
@@ -532,7 +524,7 @@ impl Sumi {
             Button::new("other-repo")
                 .ghost()
                 .small()
-                .label("別のリポジトリを選ぶ")
+                .label(tr!("guide.other_repo"))
                 .on_click(
                     cx.listener(|this, _, window, cx| this.change_repo(&ChangeRepo, window, cx)),
                 )
@@ -550,9 +542,9 @@ impl Sumi {
                 .py(px(7.))
                 .text_color(colors.muted)
                 .child(if self.loading {
-                    "読み込み中…"
+                    tr!("list.loading")
                 } else {
-                    "見つかりません。owner/name の形で入力すると指定できます"
+                    tr!("choose.none")
                 })
         });
         let rows: Vec<_> = candidates
@@ -581,9 +573,9 @@ impl Sumi {
                             .text_size(px(12.))
                             .text_color(colors.muted)
                             .child(match private {
-                                Some(true) => "非公開",
-                                Some(false) => "公開",
-                                None => "入力した名前",
+                                Some(true) => tr!("choose.private"),
+                                Some(false) => tr!("choose.public"),
+                                None => tr!("choose.typed"),
                             }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -597,9 +589,11 @@ impl Sumi {
             .v_flex()
             .w_full()
             .gap_2()
-            .child(div().text_color(colors.muted).child(format!(
-                "選んだリポジトリのissueが、todoになります。あとから {CHANGE_KEYS} で変えられます。"
-            )))
+            .child(
+                div()
+                    .text_color(colors.muted)
+                    .child(tr!("choose.body", keys = CHANGE_KEYS)),
+            )
             .child(
                 div()
                     .key_context(CHOOSE_CONTEXT)
@@ -624,9 +618,7 @@ impl Sumi {
                     .min_h(px(22.))
                     .text_size(px(13.))
                     .text_color(colors.vermilion)
-                    .when(public, |note| {
-                        note.child("公開のリポジトリです。書いたtodoは誰でも見られます。")
-                    }),
+                    .when(public, |note| note.child(tr!("choose.public_warning"))),
             )
             .child(
                 div()
@@ -637,7 +629,7 @@ impl Sumi {
                         Button::new("new-repo")
                             .ghost()
                             .small()
-                            .label("新しく作る")
+                            .label(tr!("choose.create"))
                             .on_click(|_, _, cx| cx.open_url(NEW_REPO)),
                     )
                     .when(self.repos_source == Some(Source::Browser), |buttons| {
@@ -645,7 +637,7 @@ impl Sumi {
                             Button::new("add-repo")
                                 .ghost()
                                 .small()
-                                .label("sumiが使えるリポジトリを増やす")
+                                .label(tr!("choose.add"))
                                 .on_click(|_, _, cx| cx.open_url(&auth::install_url())),
                         )
                     }),
@@ -659,9 +651,9 @@ impl Sumi {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let lead = if browser {
-            "GitHub CLIを使っているなら、ターミナルでのログインでも始められます。"
+            tr!("guide.gh.also")
         } else {
-            "ターミナルで次のコマンドを実行してください。"
+            tr!("guide.gh.only")
         };
         div()
             .v_flex()
@@ -691,17 +683,13 @@ impl Sumi {
                         Button::new("copy-gh")
                             .ghost()
                             .small()
-                            .label("コピー")
+                            .label(tr!("guide.gh.copy"))
                             .on_click(|_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(GH_LOGIN.into()))
                             }),
                     ),
             )
-            .child(
-                div()
-                    .text_color(colors.muted)
-                    .child("済んだらこの画面に戻ると、自動で先へ進みます。"),
-            )
+            .child(div().text_color(colors.muted).child(tr!("guide.gh.next")))
             .child(
                 div()
                     .flex()
@@ -712,7 +700,7 @@ impl Sumi {
                         Button::new("check-again")
                             .ghost()
                             .small()
-                            .label("もう一度確認")
+                            .label(tr!("guide.check_again"))
                             .loading(self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
                     )
@@ -720,32 +708,32 @@ impl Sumi {
                         Button::new("install-gh")
                             .ghost()
                             .small()
-                            .label("GitHub CLIを入れる")
+                            .label(tr!("guide.gh.install"))
                             .on_click(|_, _, cx| cx.open_url(GH_SITE)),
                     ),
             )
     }
 
-    fn guide_hints(&self, guide: &Guide) -> Vec<(&'static str, &'static str)> {
+    fn guide_hints(&self, guide: &Guide) -> Vec<(&'static str, String)> {
         let enter = match guide {
-            Guide::Start if self.backend.login.available => Some("ブラウザでログイン"),
-            Guide::Start => Some("もう一度確認"),
-            Guide::Waiting(_) => Some("ページを開き直す"),
-            Guide::NoAccess(Source::Browser) => Some("GitHubで許可する"),
-            Guide::NoAccess(_) => Some("もう一度確認"),
-            Guide::Choose => Some("これにする"),
+            Guide::Start if self.backend.login.available => Some(tr!("guide.browser_login")),
+            Guide::Start => Some(tr!("guide.check_again")),
+            Guide::Waiting(_) => Some(tr!("guide.reopen_page")),
+            Guide::NoAccess(Source::Browser) => Some(tr!("guide.give_access")),
+            Guide::NoAccess(_) => Some(tr!("guide.check_again")),
+            Guide::Choose => Some(tr!("hint.choose")),
             Guide::Starting | Guide::Checking => None,
         };
         let escape = match guide {
-            Guide::Starting | Guide::Waiting(_) => Some("やめる"),
+            Guide::Starting | Guide::Waiting(_) => Some(tr!("hint.cancel")),
             Guide::Start | Guide::NoAccess(_) | Guide::Choose if self.issues.is_some() => {
-                Some("一覧へ")
+                Some(tr!("hint.to_list"))
             }
-            Guide::Choose if self.blocked.is_some() => Some("戻る"),
+            Guide::Choose if self.blocked.is_some() => Some(tr!("hint.back")),
             _ => None,
         };
         let hint = |keys, label: Option<_>| label.map(|label| (keys, label));
-        let arrows = (*guide == Guide::Choose).then_some("選ぶ");
+        let arrows = (*guide == Guide::Choose).then_some(tr!("hint.select"));
         hint("↑ ↓", arrows)
             .into_iter()
             .chain(hint("enter", enter))

@@ -45,13 +45,13 @@ pub fn load(dir: &Path) -> Result<Vec<Draft>, String> {
     let json = match fs::read(&path) {
         Ok(json) => json,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err("未送信のtodoを読み込めませんでした".into()),
+        Err(_) => return Err(tr!("error.drafts_unreadable")),
     };
     serde_json::from_slice(&json).map_err(|_| {
         // Move it aside, so that the next save does not overwrite what was written.
         let broken = path.with_extension("broken.json");
         fs::rename(&path, &broken).ok();
-        format!("未送信のtodoが壊れていて読めません（{}）", broken.display())
+        tr!("error.drafts_broken", path = broken.display())
     })
 }
 

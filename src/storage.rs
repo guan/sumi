@@ -32,9 +32,7 @@ pub fn save_repo(repo: &str) -> Result<(), String> {
     };
     settings_path()
         .and_then(|path| write_json(&path, &settings).ok())
-        .ok_or_else(|| {
-            "選んだリポジトリを保存できませんでした。次の起動で選び直してください".into()
-        })
+        .ok_or_else(|| tr!("error.repo_unsaved"))
 }
 
 /// Replaces the file in one step, so that a crash leaves either the old or the new one.
