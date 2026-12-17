@@ -77,7 +77,7 @@ The first build takes a while because it compiles every dependency. Later builds
 The app uses the first of these that it finds:
 
 1. The `GITHUB_TOKEN` environment variable
-2. A login with the browser, kept in the OS keychain
+2. A login with the browser, kept in the OS keychain. After an update, macOS asks whether Sumi may use it: enter the password of your Mac and choose **Always Allow**
 3. The GitHub CLI (`gh auth token`)
 
 Logging in with the browser uses the `sumi-todo` GitHub App, which can only read and write issues in the repositories it is installed on. To use your own app instead:

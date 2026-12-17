@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::Input,
 };
@@ -47,6 +47,8 @@ pub enum Guide {
     Choose,
     /// Logged in, but the repository cannot be seen.
     NoAccess(Source),
+    /// The OS did not let us read the saved login.
+    Locked,
 }
 
 /// The browser login. Replaced in tests.
@@ -93,6 +95,9 @@ impl Sumi {
                         this.repos = repos;
                         this.repos_source = Some(source);
                         this.error = None;
+                        if this.blocked == Some(Guide::Locked) {
+                            this.blocked = None;
+                        }
                         if !this.logging_in() {
                             this.guide = Some(Guide::Choose);
                         }
@@ -216,6 +221,9 @@ impl Sumi {
             Some(Guide::Start | Guide::NoAccess(_)) => self.reload(cx),
             // A repository may have been created or added on GitHub.
             Some(Guide::Choose) => self.load_repos(cx),
+            // Trying again can make macOS ask for permission, and closing that question brings the
+            // user back here. It would never stop asking, so wait for the user to try again.
+            Some(Guide::Locked) => {}
             _ => {}
         }
     }
@@ -225,6 +233,7 @@ impl Sumi {
             Some(Guide::Start) if self.backend.login.available => self.start_login(cx),
             Some(Guide::Waiting(_)) => cx.open_url(&auth::device_url()),
             Some(Guide::NoAccess(Source::Browser)) => cx.open_url(&auth::install_url()),
+            Some(Guide::Locked) => self.reload(cx),
             _ => self.check_again(cx),
         }
     }
@@ -235,7 +244,9 @@ impl Sumi {
                 self.login_task = None;
                 self.guide = Some(Guide::Start);
             }
-            Some(Guide::Start | Guide::NoAccess(_) | Guide::Choose) if self.issues.is_some() => {
+            Some(Guide::Start | Guide::NoAccess(_) | Guide::Locked | Guide::Choose)
+                if self.issues.is_some() =>
+            {
                 self.guide = None;
                 self.error = None;
             }
@@ -439,6 +450,33 @@ impl Sumi {
                                 .label(tr!("guide.other_account"))
                                 .on_click(cx.listener(|this, _, _, cx| this.log_in_again(cx))),
                         ),
+                ),
+            Guide::Locked => page
+                .child(title(tr!("guide.locked.title")))
+                .child(muted(if cfg!(target_os = "macos") {
+                    tr!("guide.locked.body_mac")
+                } else {
+                    tr!("guide.locked.body")
+                }))
+                .child(
+                    Button::new("try-again")
+                        .primary()
+                        .large()
+                        .mt_2()
+                        .label(tr!("guide.try_again"))
+                        .loading(self.loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                )
+                .child(muted(tr!("guide.locked.other")))
+                .child(
+                    div().ml(px(-8.)).child(
+                        Button::new("log-in-again")
+                            .ghost()
+                            .small()
+                            .label(tr!("guide.login_again"))
+                            .disabled(self.loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.log_in_again(cx))),
+                    ),
                 ),
             Guide::NoAccess(_) => page
                 .child(title(tr!("guide.missing.title")))
@@ -721,12 +759,15 @@ impl Sumi {
             Guide::Waiting(_) => Some(tr!("guide.reopen_page")),
             Guide::NoAccess(Source::Browser) => Some(tr!("guide.give_access")),
             Guide::NoAccess(_) => Some(tr!("guide.check_again")),
+            Guide::Locked => Some(tr!("guide.try_again")),
             Guide::Choose => Some(tr!("hint.choose")),
             Guide::Starting | Guide::Checking => None,
         };
         let escape = match guide {
             Guide::Starting | Guide::Waiting(_) => Some(tr!("hint.cancel")),
-            Guide::Start | Guide::NoAccess(_) | Guide::Choose if self.issues.is_some() => {
+            Guide::Start | Guide::NoAccess(_) | Guide::Locked | Guide::Choose
+                if self.issues.is_some() =>
+            {
                 Some(tr!("hint.to_list"))
             }
             Guide::Choose if self.blocked.is_some() => Some(tr!("hint.back")),

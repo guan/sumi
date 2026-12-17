@@ -185,6 +185,18 @@ guide.gh.only:
 guide.give_access:
   en: "Allow on GitHub"
   ja: "GitHubで許可する"
+guide.locked.body:
+  en: "Your system did not let Sumi read the login it saved."
+  ja: "保存したログインを、システムから読み取れませんでした。"
+guide.locked.body_mac:
+  en: "After an update, macOS asks before Sumi may use the login it saved. Try again, enter the password of your Mac, and choose “Always Allow”. Sumi never sees that password."
+  ja: "アプリを更新すると、保存したログインを使ってよいか、macOSが確認します。もう一度試し、Macのパスワードを入力して「常に許可」を押してください。パスワードがSumiに渡ることはありません。"
+guide.locked.other:
+  en: "You can also delete the saved login and start over."
+  ja: "保存したログインを消して、やり直すこともできます。"
+guide.locked.title:
+  en: "Could not read your login"
+  ja: "ログインを読み取れませんでした"
 guide.login_again:
   en: "Log in again with the browser"
   ja: "ブラウザでログインし直す"
@@ -218,6 +230,9 @@ guide.starting.body:
 guide.starting.title:
   en: "Getting ready to log in"
   ja: "ログインの準備をしています"
+guide.try_again:
+  en: "Try again"
+  ja: "もう一度試す"
 guide.waiting.body:
   en: "Paste this code into the GitHub page that opened, then approve. The code is already copied."
   ja: "開いたGitHubのページに、このコードを貼り付けて承認してください。コードはコピー済みです。"

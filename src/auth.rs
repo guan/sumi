@@ -30,6 +30,8 @@ pub enum Source {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
     SignedOut,
+    /// There may be a saved login, but the OS did not let us read it.
+    Locked,
     Failed(String),
 }
 
@@ -37,6 +39,7 @@ impl From<AuthError> for String {
     fn from(error: AuthError) -> Self {
         match error {
             AuthError::SignedOut => tr!("error.signed_out"),
+            AuthError::Locked => tr!("error.login_unreadable"),
             AuthError::Failed(message) => message,
         }
     }
@@ -99,7 +102,7 @@ pub fn token() -> Result<(String, Source), AuthError> {
         return Ok((token, Source::Environment));
     }
     if browser_login_available()
-        && let Some(token) = LOGIN.token().map_err(AuthError::Failed)?
+        && let Some(token) = LOGIN.token()?
     {
         return Ok((token, Source::Browser));
     }
@@ -110,25 +113,29 @@ pub fn token() -> Result<(String, Source), AuthError> {
 
 /// Where the login is kept between runs.
 trait Store: Send + Sync {
-    fn load(&self) -> Result<Option<String>, String>;
+    fn load(&self) -> Result<Option<String>, AuthError>;
     fn save(&self, value: &str) -> Result<(), String>;
+    /// Works even if the login cannot be read.
     fn delete(&self);
 }
 
 struct Keychain;
 
 impl Keychain {
+    const SERVICE: &str = "sumi";
+    const ACCOUNT: &str = "github.com";
+
     fn entry() -> keyring::Result<keyring::Entry> {
-        keyring::Entry::new("sumi", "github.com")
+        keyring::Entry::new(Self::SERVICE, Self::ACCOUNT)
     }
 }
 
 impl Store for Keychain {
-    fn load(&self) -> Result<Option<String>, String> {
+    fn load(&self) -> Result<Option<String>, AuthError> {
         match Self::entry().and_then(|entry| entry.get_password()) {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(tr!("error.login_unreadable")),
+            Err(_) => Err(AuthError::Locked),
         }
     }
 
@@ -138,6 +145,18 @@ impl Store for Keychain {
             .map_err(|_| tr!("error.login_unsaved"))
     }
 
+    /// `keyring` reads the login before deleting it, so macOS would ask for permission again, and
+    /// a login that cannot be read could never be replaced. This command does not read it.
+    #[cfg(target_os = "macos")]
+    fn delete(&self) {
+        Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", Self::SERVICE])
+            .args(["-a", Self::ACCOUNT])
+            .output()
+            .ok();
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn delete(&self) {
         Self::entry()
             .and_then(|entry| entry.delete_credential())
@@ -202,9 +221,9 @@ impl BrowserLogin {
         self.login.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn load(&self) -> Result<Option<Login>, String> {
+    fn load(&self) -> Result<Option<Login>, AuthError> {
         let saved = self.store.load()?;
-        // An unreadable login is as good as none: logging in again replaces it.
+        // A damaged login is as good as none: logging in again replaces it.
         Ok(saved.and_then(|json| serde_json::from_str(&json).ok()))
     }
 
@@ -265,7 +284,7 @@ impl BrowserLogin {
         }
     }
 
-    fn token(&self) -> Result<Option<String>, String> {
+    fn token(&self) -> Result<Option<String>, AuthError> {
         let mut current = self.lock();
         if current.is_none() {
             *current = Some(self.load()?);
@@ -275,7 +294,7 @@ impl BrowserLogin {
             // Another window of the app may have refreshed it already.
             let mut login = self.load()?;
             if let Some(old) = login.take_if(|login| !login.is_fresh()) {
-                login = self.refresh(&old)?;
+                login = self.refresh(&old).map_err(AuthError::Failed)?;
             }
             *current = Some(login);
         }
@@ -388,7 +407,7 @@ mod tests {
     struct Memory(Arc<Mutex<Option<String>>>);
 
     impl Store for Memory {
-        fn load(&self) -> Result<Option<String>, String> {
+        fn load(&self) -> Result<Option<String>, AuthError> {
             Ok(self.0.lock().unwrap().clone())
         }
         fn save(&self, value: &str) -> Result<(), String> {
@@ -436,6 +455,44 @@ mod tests {
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("POST /login/device/code"));
         assert!(requests[1].contains("device_code=d"));
+    }
+
+    #[test]
+    fn login_that_cannot_be_read_can_be_replaced() {
+        /// Like a login saved by an older version that macOS does not let this one read.
+        struct Locked(Memory);
+
+        impl Store for Locked {
+            fn load(&self) -> Result<Option<String>, AuthError> {
+                let saved = self.0.load()?;
+                if saved.as_deref() == Some("locked") {
+                    return Err(AuthError::Locked);
+                }
+                Ok(saved)
+            }
+            fn save(&self, value: &str) -> Result<(), String> {
+                self.load().map_err(String::from)?;
+                self.0.save(value)
+            }
+            fn delete(&self) {
+                self.0.delete();
+            }
+        }
+
+        let (web, server) = serve(&[
+            ok(r#"{"device_code": "d", "user_code": "AB-CD", "interval": 5}"#),
+            ok(r#"{"access_token": "new"}"#),
+        ]);
+        let store = Memory::default();
+        store.save("locked").unwrap();
+        let login = BrowserLogin::new(web, Box::new(Locked(store)));
+        assert_eq!(login.token(), Err(AuthError::Locked));
+        login.forget();
+        assert_eq!(login.token(), Ok(None));
+        let code = login.begin().unwrap();
+        assert_eq!(login.poll(&code), Poll::Done);
+        assert_eq!(login.token(), Ok(Some("new".into())));
+        server.join().unwrap();
     }
 
     #[test]
