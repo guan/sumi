@@ -1,11 +1,15 @@
 //! Reads and updates issues on GitHub. Requests block the calling thread, so call this in the background.
 
-use std::{collections::HashSet, path::PathBuf, process::Command, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use ureq::{Agent, RequestBuilder, config::RedirectAuthHeaders};
 
-use crate::{INBOX_LABEL, drafts::Draft};
+use crate::{
+    INBOX_LABEL,
+    auth::{self, AuthError, Source},
+    drafts::Draft,
+};
 
 const DEFAULT_REPO: &str = "guan/todos";
 const PER_PAGE: usize = 100;
@@ -57,6 +61,47 @@ pub enum EditError {
     Failed(String),
     /// The title was changed elsewhere, to the one given here. Nothing was sent.
     TitleChanged(String),
+}
+
+/// Why the list could not be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// `refused` is true if there was a login, but GitHub no longer accepts it.
+    SignedOut {
+        refused: bool,
+    },
+    /// The repository does not exist, or this login may not see it.
+    NoAccess(Source),
+    Failed(String),
+}
+
+impl From<String> for LoadError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<AuthError> for LoadError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::SignedOut => Self::SignedOut { refused: false },
+            AuthError::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
+fn load_error(error: &ureq::Error, repo: &str, token: &str, source: Source) -> LoadError {
+    match (error, source) {
+        (ureq::Error::StatusCode(401), Source::Environment) => LoadError::Failed(
+            "GITHUB_TOKEN がGitHubに拒否されました。外すか、新しくして起動し直してください".into(),
+        ),
+        (ureq::Error::StatusCode(401), _) => {
+            auth::reject(token);
+            LoadError::SignedOut { refused: true }
+        }
+        (ureq::Error::StatusCode(404), _) => LoadError::NoAccess(source),
+        _ => LoadError::Failed(describe(error, repo)),
+    }
 }
 
 impl From<String> for EditError {
@@ -112,20 +157,22 @@ fn parse_repo(repo: &str) -> Result<String, String> {
 }
 
 /// Fetches every open issue, and up to 100 of the most recently updated closed ones.
-pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, String> {
-    let token = token()?;
+pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, LoadError> {
+    let (token, source) = auth::token()?;
     let agent = agent();
+    let failed = |error| load_error(&error, repo, &token, source);
 
     let mut issues = Vec::new();
     for page in 1.. {
-        let batch = fetch_page(&agent, API, &token, repo, "state=open", page)?;
+        let batch = fetch_page(&agent, API, &token, repo, "state=open", page).map_err(failed)?;
         let last = batch.len() < PER_PAGE;
         issues.extend(batch);
         if last {
             break;
         }
     }
-    let mut closed = fetch_page(&agent, API, &token, repo, "state=closed&sort=updated", 1)?;
+    let mut closed =
+        fetch_page(&agent, API, &token, repo, "state=closed&sort=updated", 1).map_err(failed)?;
     // Timestamps are ISO 8601, so they can be compared as strings.
     closed.sort_by(|a, b| b.closed_at.cmp(&a.closed_at));
     issues.extend(closed);
@@ -135,7 +182,7 @@ pub fn fetch_issues(repo: &str) -> Result<Vec<Issue>, String> {
 
 /// Sends only what changed, so edits made elsewhere are left alone.
 pub fn edit(repo: &str, number: u64, edit: &Edit) -> Result<(), EditError> {
-    let token = token()?;
+    let (token, _) = auth::token().map_err(String::from)?;
     match edit {
         Edit::State(state) => patch_state(API, &token, repo, number, *state)?,
         Edit::Inbox(inbox) => set_inbox(API, &token, repo, number, *inbox)?,
@@ -259,8 +306,8 @@ impl SendError {
 /// Creates an issue from a draft. Never creates it twice: whenever an earlier request may have
 /// gone through, this looks for its issue instead of sending blindly.
 pub fn create(repo: &str, draft: &Draft) -> Result<Issue, SendError> {
-    let token = token().map_err(|message| SendError {
-        message,
+    let (token, _) = auth::token().map_err(|error| SendError {
+        message: error.into(),
         maybe_sent: draft.maybe_sent,
     })?;
     create_with(API, &token, repo, draft)
@@ -315,7 +362,8 @@ fn find(
     repo: &str,
     draft: &Draft,
 ) -> Result<Option<Issue>, String> {
-    let issues = fetch_page(agent, api, token, repo, "state=all&sort=created", 1)?;
+    let issues = fetch_page(agent, api, token, repo, "state=all&sort=created", 1)
+        .map_err(|error| describe(&error, repo))?;
     Ok(issues.into_iter().find(|issue| issue.is_from(draft)))
 }
 
@@ -357,7 +405,7 @@ fn split_labels(text: &str, known: &[Label]) -> (String, Vec<String>) {
     (words.join(" "), labels)
 }
 
-fn agent() -> Agent {
+pub fn agent() -> Agent {
     Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         // Renamed repositories redirect. Send the token only within the same host.
@@ -388,9 +436,9 @@ fn fetch_page(
     repo: &str,
     query: &str,
     page: usize,
-) -> Result<Vec<Issue>, String> {
+) -> Result<Vec<Issue>, ureq::Error> {
     let url = format!("{api}/repos/{repo}/issues?{query}&per_page={PER_PAGE}&page={page}");
-    get(agent, &url, token, repo)
+    get_json(agent, &url, token)
 }
 
 fn get<T: serde::de::DeserializeOwned>(
@@ -399,16 +447,23 @@ fn get<T: serde::de::DeserializeOwned>(
     token: &str,
     repo: &str,
 ) -> Result<T, String> {
+    get_json(agent, url, token).map_err(|error| describe(&error, repo))
+}
+
+fn get_json<T: serde::de::DeserializeOwned>(
+    agent: &Agent,
+    url: &str,
+    token: &str,
+) -> Result<T, ureq::Error> {
     with_headers(agent.get(url), token)
         .call()
         .and_then(|mut response| response.body_mut().read_json())
-        .map_err(|error| describe(&error, repo))
 }
 
 fn describe(error: &ureq::Error, repo: &str) -> String {
     match error {
         ureq::Error::StatusCode(401) => {
-            "GitHubの認証に失敗しました。`gh auth login` でログインし直してください".into()
+            "GitHubへのログインが無効です。再読み込みして、ログインし直してください".into()
         }
         ureq::Error::StatusCode(403 | 429) => {
             "GitHubに拒否されました。権限か利用回数の上限を確認してください".into()
@@ -423,64 +478,8 @@ fn describe(error: &ureq::Error, repo: &str) -> String {
     }
 }
 
-/// `GITHUB_TOKEN`, falling back to `gh auth token`. Errors never include the token.
-fn token() -> Result<String, String> {
-    if let Some(token) = std::env::var("GITHUB_TOKEN").ok().and_then(non_empty) {
-        return Ok(token);
-    }
-    gh_candidates()
-        .into_iter()
-        .find_map(|gh| {
-            let output = gh_command(gh).output().ok()?;
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8(output.stdout).ok())
-                .flatten()
-                .and_then(non_empty)
-        })
-        .ok_or_else(|| {
-            "GitHubのトークンがありません。`gh auth login` でログインしてください".into()
-        })
-}
-
-fn non_empty(value: String) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.into())
-}
-
-fn gh_command(gh: PathBuf) -> Command {
-    let mut command = Command::new(gh);
-    command.args(["auth", "token", "--hostname", "github.com"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // Do not flash a console window (CREATE_NO_WINDOW).
-        command.creation_flags(0x0800_0000);
-    }
-    command
-}
-
-/// Apps launched from Finder do not inherit the shell's PATH, so try the standard locations too.
-fn gh_candidates() -> Vec<PathBuf> {
-    let mut candidates = vec![PathBuf::from("gh")];
-    #[cfg(not(windows))]
-    {
-        candidates.push("/opt/homebrew/bin/gh".into());
-        candidates.push("/usr/local/bin/gh".into());
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(PathBuf::from(home).join(".local/bin/gh"));
-        }
-    }
-    #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(dir).join("GitHub CLI").join("gh.exe"));
-    }
-    candidates
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -512,7 +511,7 @@ mod tests {
 
     /// Serves the responses in order and returns the requests. An empty status drops the
     /// connection without answering.
-    fn serve(responses: &[(&str, String)]) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    pub fn serve(responses: &[(&str, String)]) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read as _, Write as _};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -530,6 +529,7 @@ mod tests {
                     received.ends_with("\r\n\r\n")
                         && (received.starts_with("GET") || received.starts_with("DELETE"))
                         || received.ends_with('}')
+                        || form_is_complete(received)
                 };
                 while !complete(&received) {
                     let read = stream.read(&mut buffer).unwrap();
@@ -550,6 +550,15 @@ mod tests {
             responses.into_iter().map(serve_one).collect()
         });
         (api, server)
+    }
+
+    fn form_is_complete(request: &str) -> bool {
+        let Some((head, body)) = request.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let head = head.to_ascii_lowercase();
+        head.contains("x-www-form-urlencoded")
+            && head.contains(&format!("content-length: {}", body.len()))
     }
 
     fn sent_json(request: &str) -> serde_json::Value {
