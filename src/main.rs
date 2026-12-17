@@ -1,3 +1,6 @@
+// Without this, Windows opens a console window next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // gpui-kit macros refer to `gpui::`, so provide an alias.
 extern crate gpui_kit as gpui;
 
@@ -85,7 +88,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextRepo, choosing),
         KeyBinding::new("up", PreviousRepo, choosing),
         KeyBinding::new("escape", Back, choosing),
-        KeyBinding::new("cmd-,", ChangeRepo, None),
+        KeyBinding::new(CHANGE_REPO_KEY, ChangeRepo, None),
         KeyBinding::new("enter", Proceed, Some(GUIDE_CONTEXT)),
         KeyBinding::new("escape", Back, Some(GUIDE_CONTEXT)),
         KeyBinding::new("escape", CancelEdit, Some("EditTitle > Input")),
@@ -110,6 +113,17 @@ const RELOAD: &str = "icons/refresh-cw.svg";
 const SEAL_TIME: Duration = Duration::from_millis(650);
 /// How long quitting may wait for changes that are still being sent.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const CHANGE_REPO_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-,"
+} else {
+    "ctrl-,"
+};
+const QUIT_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-q"
+} else {
+    "ctrl-q"
+};
 
 type Fetch = Arc<dyn Fn(&str) -> Result<Vec<Issue>, LoadError> + Send + Sync>;
 type DirFor = Arc<dyn Fn(&str) -> Option<PathBuf>>;
@@ -1475,7 +1489,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             bind_keys(cx);
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([KeyBinding::new(QUIT_KEY, Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus([Menu::new("sumi").items([
                 MenuItem::action("リポジトリを変える…", ChangeRepo),
@@ -2398,7 +2412,7 @@ mod tests {
 
         // A todo that could not be sent belongs to the first repository.
         cx.simulate_input("a");
-        cx.simulate_keystrokes("enter cmd-,");
+        cx.simulate_keystrokes(&format!("enter {CHANGE_REPO_KEY}"));
         cx.run_until_parked();
         cx.simulate_keystrokes("escape");
         sumi.read_with(cx, |sumi, _| {
@@ -2406,7 +2420,7 @@ mod tests {
             assert_eq!(sumi.drafts.len(), 1);
         });
 
-        cx.simulate_keystrokes("cmd-,");
+        cx.simulate_keystrokes(CHANGE_REPO_KEY);
         cx.simulate_input("o/other");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
@@ -2426,7 +2440,7 @@ mod tests {
             draft.sending = true;
             sumi.drafts = vec![draft];
         });
-        cx.simulate_keystrokes("cmd-,");
+        cx.simulate_keystrokes(CHANGE_REPO_KEY);
         cx.simulate_input("o/other");
         cx.simulate_keystrokes("enter");
         sumi.update(cx, |sumi, _| {
@@ -2438,7 +2452,7 @@ mod tests {
         cx.run_until_parked();
 
         // SUMI_REPO wins over choosing.
-        cx.simulate_keystrokes("cmd-,");
+        cx.simulate_keystrokes(CHANGE_REPO_KEY);
         sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
     }
 }

@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    Sizable as _, StyledExt as _,
+    ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::Input,
 };
@@ -24,6 +24,11 @@ use crate::{
 pub const GUIDE_CONTEXT: &str = "Guide";
 pub const CHOOSE_CONTEXT: &str = "ChooseRepo";
 const NEW_REPO: &str = "https://github.com/new?name=todos&visibility=private";
+const CHANGE_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘,"
+} else {
+    "Ctrl+,"
+};
 const GH_LOGIN: &str = "gh auth login";
 const GH_SITE: &str = "https://cli.github.com";
 
@@ -374,7 +379,7 @@ impl Sumi {
                         .py_3()
                         .rounded(px(8.))
                         .bg(colors.selection)
-                        .font_family("Menlo")
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_size(px(26.))
                         .line_height(px(34.))
                         .child(code.clone()),
@@ -592,11 +597,9 @@ impl Sumi {
             .v_flex()
             .w_full()
             .gap_2()
-            .child(
-                div().text_color(colors.muted).child(
-                    "選んだリポジトリのissueが、todoになります。あとから ⌘, で変えられます。",
-                ),
-            )
+            .child(div().text_color(colors.muted).child(format!(
+                "選んだリポジトリのissueが、todoになります。あとから {CHANGE_KEYS} で変えられます。"
+            )))
             .child(
                 div()
                     .key_context(CHOOSE_CONTEXT)
@@ -679,7 +682,11 @@ impl Sumi {
                     .py_1()
                     .rounded(px(6.))
                     .bg(colors.selection)
-                    .child(div().font_family("Menlo").child(GH_LOGIN))
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(GH_LOGIN),
+                    )
                     .child(
                         Button::new("copy-gh")
                             .ghost()
