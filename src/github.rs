@@ -13,7 +13,6 @@ use crate::{
 
 const PER_PAGE: usize = 100;
 const API: &str = "https://api.github.com";
-const UNCONFIRMED: &str = "GitHubで変更されたことを確認できませんでした";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Issue {
@@ -91,9 +90,9 @@ impl From<AuthError> for LoadError {
 
 fn load_error(error: &ureq::Error, repo: &str, token: &str, source: Source) -> LoadError {
     match (error, source) {
-        (ureq::Error::StatusCode(401), Source::Environment) => LoadError::Failed(
-            "GITHUB_TOKEN がGitHubに拒否されました。外すか、新しくして起動し直してください".into(),
-        ),
+        (ureq::Error::StatusCode(401), Source::Environment) => {
+            LoadError::Failed(tr!("error.token_refused"))
+        }
         (ureq::Error::StatusCode(401), _) => {
             auth::reject(token);
             LoadError::SignedOut { refused: true }
@@ -139,7 +138,7 @@ pub fn repo_from_env() -> Result<Option<String>, String> {
     match std::env::var("SUMI_REPO") {
         Ok(repo) if !repo.trim().is_empty() => parse_repo(repo.trim())
             .map(Some)
-            .ok_or_else(|| "SUMI_REPO は owner/name の形で指定してください".into()),
+            .ok_or_else(|| tr!("error.repo_format")),
         _ => Ok(None),
     }
 }
@@ -233,7 +232,7 @@ fn fetch_repos_with(api: &str, token: &str, source: Source) -> Result<Vec<Repo>,
     }
 
     let agent = agent();
-    let failed = |error| load_error(&error, "リポジトリの一覧", token, source);
+    let failed = |error| load_error(&error, &tr!("repo.list"), token, source);
     let mut repos = Vec::new();
     if source == Source::Browser {
         // The app sees only the repositories it was given.
@@ -311,7 +310,7 @@ fn patch_title(
         .and_then(|mut response| response.body_mut().read_json())
         .map_err(|error| describe(&error, repo))?;
     if updated.title == from {
-        return Err(EditError::Failed(UNCONFIRMED.into()));
+        return Err(EditError::Failed(tr!("error.unconfirmed")));
     }
     Ok(())
 }
@@ -343,7 +342,7 @@ fn set_inbox(api: &str, token: &str, repo: &str, number: u64, inbox: bool) -> Re
     if labels.iter().any(|label| label.name == INBOX_LABEL) == inbox {
         Ok(())
     } else {
-        Err(UNCONFIRMED.into())
+        Err(tr!("error.unconfirmed"))
     }
 }
 
@@ -367,7 +366,7 @@ fn patch_state(
     if issue.number == number && issue.state == state {
         Ok(())
     } else {
-        Err(UNCONFIRMED.into())
+        Err(tr!("error.unconfirmed"))
     }
 }
 
@@ -554,18 +553,18 @@ fn get_json<T: serde::de::DeserializeOwned>(
 fn describe(error: &ureq::Error, repo: &str) -> String {
     match error {
         ureq::Error::StatusCode(401) => {
-            "GitHubへのログインが無効です。再読み込みして、ログインし直してください".into()
+            tr!("error.login_invalid")
         }
         ureq::Error::StatusCode(403 | 429) => {
-            "GitHubに拒否されました。権限か利用回数の上限を確認してください".into()
+            tr!("error.forbidden")
         }
         ureq::Error::StatusCode(404) => {
-            format!("{repo} が見つからないか、権限がありません")
+            tr!("error.not_found", repo = repo)
         }
-        ureq::Error::StatusCode(422) => "GitHubが内容を受け付けませんでした".into(),
-        ureq::Error::StatusCode(code) => format!("GitHubがエラーを返しました（{code}）"),
-        ureq::Error::Json(_) => "GitHubの応答を読み取れませんでした".into(),
-        _ => "GitHubに接続できませんでした".into(),
+        ureq::Error::StatusCode(422) => tr!("error.rejected"),
+        ureq::Error::StatusCode(code) => tr!("error.status", code = code),
+        ureq::Error::Json(_) => tr!("error.unreadable"),
+        _ => tr!("error.offline"),
     }
 }
 

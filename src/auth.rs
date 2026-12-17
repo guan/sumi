@@ -36,7 +36,7 @@ pub enum AuthError {
 impl From<AuthError> for String {
     fn from(error: AuthError) -> Self {
         match error {
-            AuthError::SignedOut => "GitHubにログインしていません".into(),
+            AuthError::SignedOut => tr!("error.signed_out"),
             AuthError::Failed(message) => message,
         }
     }
@@ -128,14 +128,14 @@ impl Store for Keychain {
         match Self::entry().and_then(|entry| entry.get_password()) {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err("保存したログインを読み取れませんでした".into()),
+            Err(_) => Err(tr!("error.login_unreadable")),
         }
     }
 
     fn save(&self, value: &str) -> Result<(), String> {
         Self::entry()
             .and_then(|entry| entry.set_password(value))
-            .map_err(|_| "ログインを保存できませんでした".into())
+            .map_err(|_| tr!("error.login_unsaved"))
     }
 
     fn delete(&self) {
@@ -209,7 +209,7 @@ impl BrowserLogin {
     }
 
     fn save(&self, login: &Login) -> Result<(), String> {
-        let json = serde_json::to_string(login).map_err(|_| "ログインを保存できませんでした")?;
+        let json = serde_json::to_string(login).map_err(|_| tr!("error.login_unsaved"))?;
         self.store.save(&json)
     }
 
@@ -222,9 +222,9 @@ impl BrowserLogin {
             .and_then(|mut response| response.body_mut().read_json())
             .map_err(|error| match error {
                 ureq::Error::StatusCode(_) | ureq::Error::Json(_) => {
-                    "GitHubのログインを始められませんでした".into()
+                    tr!("error.login_not_started")
                 }
-                _ => "GitHubに接続できませんでした".into(),
+                _ => tr!("error.offline"),
             })
     }
 
@@ -248,14 +248,12 @@ impl BrowserLogin {
         match response.error.as_deref() {
             Some("authorization_pending") => Poll::Pending,
             Some("slow_down") => Poll::SlowDown(response.interval.unwrap_or(code.interval + 5)),
-            Some("expired_token") => {
-                Poll::Failed("コードの期限が切れました。もう一度ログインしてください".into())
-            }
-            Some("access_denied") => Poll::Failed("GitHubでキャンセルされました".into()),
-            Some(_) => Poll::Failed("GitHubにログインできませんでした".into()),
+            Some("expired_token") => Poll::Failed(tr!("error.code_expired")),
+            Some("access_denied") => Poll::Failed(tr!("error.login_cancelled")),
+            Some(_) => Poll::Failed(tr!("error.login_failed")),
             None => {
                 let Some(login) = response.login() else {
-                    return Poll::Failed("GitHubにログインできませんでした".into());
+                    return Poll::Failed(tr!("error.login_failed"));
                 };
                 let mut current = self.lock();
                 if let Err(message) = self.save(&login) {

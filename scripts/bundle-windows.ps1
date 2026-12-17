@@ -1,4 +1,4 @@
-# Builds target/sumi-<version>-windows-x64.zip for a release.
+# Builds target/Sumi-<version>-windows-x64.zip for a release.
 $ErrorActionPreference = "Stop"
 Set-Location "$PSScriptRoot/.."
 
@@ -6,6 +6,14 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$zip = "target/sumi-$version-windows-x64.zip"
-Compress-Archive -Path target/release/sumi.exe -DestinationPath $zip -Force
+$folder = "target/Sumi"
+Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue
+New-Item $folder -ItemType Directory | Out-Null
+Copy-Item target/release/sumi.exe "$folder/Sumi.exe"
+Copy-Item LICENSE "$folder/LICENSE.txt"
+python scripts/third-party-licenses.py x86_64-pc-windows-msvc "$folder/THIRD-PARTY-LICENSES.txt"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$zip = "target/Sumi-$version-windows-x64.zip"
+Compress-Archive -Path $folder -DestinationPath $zip -Force
 Write-Output $zip

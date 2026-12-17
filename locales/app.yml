@@ -1,0 +1,316 @@
+_version: 2
+add.placeholder:
+  en: "Write a todo"
+  ja: "やることを書く"
+choose.add:
+  en: "Let Sumi use more repositories"
+  ja: "Sumiが使えるリポジトリを増やす"
+choose.body:
+  en: "The issues in this repository become your todos. Press %{keys} to change it later."
+  ja: "選んだリポジトリのissueが、todoになります。あとから %{keys} で変えられます。"
+choose.create:
+  en: "Create one"
+  ja: "新しく作る"
+choose.filter:
+  en: "Filter by name"
+  ja: "名前で絞り込む"
+choose.none:
+  en: "Nothing found. You can also type owner/name"
+  ja: "見つかりません。owner/name の形で入力すると指定できます"
+choose.private:
+  en: "Private"
+  ja: "非公開"
+choose.public:
+  en: "Public"
+  ja: "公開"
+choose.public_warning:
+  en: "This repository is public. Anyone can read your todos."
+  ja: "公開のリポジトリです。書いたtodoは誰でも見られます。"
+choose.title:
+  en: "Where to keep your todos"
+  ja: "todoを置くリポジトリ"
+choose.typed:
+  en: "As typed"
+  ja: "入力した名前"
+error.code_expired:
+  en: "The code has expired. Log in again"
+  ja: "コードの期限が切れました。もう一度ログインしてください"
+error.complete:
+  en: "Could not complete “%{title}”. %{error}"
+  ja: "「%{title}」を完了にできませんでした。%{error}"
+error.drafts_broken:
+  en: "The unsent todos are damaged and cannot be read (%{path})"
+  ja: "未送信のtodoが壊れていて読めません（%{path}）"
+error.drafts_unreadable:
+  en: "Could not read the unsent todos"
+  ja: "未送信のtodoを読み込めませんでした"
+error.drafts_unsaved:
+  en: "Could not save the unsent todos. Keep Sumi open until they are sent"
+  ja: "未送信のtodoを保存できません。送信が終わるまで閉じないでください"
+error.edit_dropped:
+  en: "This todo was moved elsewhere, so it was not changed to “%{text}”"
+  ja: "ほかで移動されたため、「%{text}」への変更をやめました"
+error.forbidden:
+  en: "GitHub refused the request. Check your permissions or the rate limit"
+  ja: "GitHubに拒否されました。権限か利用回数の上限を確認してください"
+error.input_in_use:
+  en: "The input already has text, so this cannot be moved back"
+  ja: "入力欄に書きかけがあるため戻せません"
+error.login_cancelled:
+  en: "The login was cancelled on GitHub"
+  ja: "GitHubでキャンセルされました"
+error.login_expired:
+  en: "Your GitHub login is no longer valid"
+  ja: "GitHubへのログインが無効になりました"
+error.login_failed:
+  en: "Could not log in to GitHub"
+  ja: "GitHubにログインできませんでした"
+error.login_invalid:
+  en: "Your GitHub login is no longer valid. Reload, then log in again"
+  ja: "GitHubへのログインが無効です。再読み込みして、ログインし直してください"
+error.login_not_started:
+  en: "Could not start logging in to GitHub"
+  ja: "GitHubのログインを始められませんでした"
+error.login_unreadable:
+  en: "Could not read the saved login"
+  ja: "保存したログインを読み取れませんでした"
+error.login_unsaved:
+  en: "Could not save the login"
+  ja: "ログインを保存できませんでした"
+error.maybe_sent:
+  en: "This may have reached GitHub already. Send it again first to find out"
+  ja: "GitHubに届いている可能性があります。先に再送で確かめてください"
+error.no_access:
+  en: "The repository was not found, or you have no access to it"
+  ja: "リポジトリが見つからないか、権限がありません"
+error.not_found:
+  en: "%{repo} was not found, or you have no access to it"
+  ja: "%{repo} が見つからないか、権限がありません"
+error.offline:
+  en: "Could not reach GitHub"
+  ja: "GitHubに接続できませんでした"
+error.rejected:
+  en: "GitHub did not accept the content"
+  ja: "GitHubが内容を受け付けませんでした"
+error.rename:
+  en: "Could not change “%{title}”. %{error}"
+  ja: "「%{title}」を変更できませんでした。%{error}"
+error.reopen:
+  en: "Could not reopen “%{title}”. %{error}"
+  ja: "「%{title}」を再開できませんでした。%{error}"
+error.repo_format:
+  en: "SUMI_REPO must look like owner/name"
+  ja: "SUMI_REPO は owner/name の形で指定してください"
+error.repo_pinned:
+  en: "The repository is set by SUMI_REPO. To change it here, remove that and restart Sumi"
+  ja: "リポジトリは SUMI_REPO で指定されています。変えるには、外して起動し直してください"
+error.repo_unsaved:
+  en: "Could not save the repository you chose. Choose it again the next time you open Sumi"
+  ja: "選んだリポジトリを保存できませんでした。次の起動で選び直してください"
+error.showing_cache:
+  en: ". Showing the previous list"
+  ja: "。前回の一覧を表示しています"
+error.signed_out:
+  en: "You are not logged in to GitHub"
+  ja: "GitHubにログインしていません"
+error.status:
+  en: "GitHub returned an error (%{code})"
+  ja: "GitHubがエラーを返しました（%{code}）"
+error.still_sending:
+  en: "Something is still being sent. Choose again in a moment"
+  ja: "送信が終わってから、もう一度選んでください"
+error.title_changed:
+  en: "The title was changed elsewhere to “%{latest}”, so it was not changed to “%{to}”"
+  ja: "ほかで「%{latest}」に変更されていたため、「%{to}」にしませんでした"
+error.to_inbox:
+  en: "Could not move “%{title}” to Inbox. %{error}"
+  ja: "「%{title}」をInboxへ移動できませんでした。%{error}"
+error.to_open:
+  en: "Could not move “%{title}” to Open. %{error}"
+  ja: "「%{title}」をOpenへ移動できませんでした。%{error}"
+error.token_refused:
+  en: "GitHub refused GITHUB_TOKEN. Remove or replace it, then restart Sumi"
+  ja: "GITHUB_TOKEN がGitHubに拒否されました。外すか、新しくして起動し直してください"
+error.unconfirmed:
+  en: "Could not confirm the change on GitHub"
+  ja: "GitHubで変更されたことを確認できませんでした"
+error.unreadable:
+  en: "Could not read the response from GitHub"
+  ja: "GitHubの応答を読み取れませんでした"
+error.unsent:
+  en: "Could not send “%{title}”. %{error}"
+  ja: "「%{title}」を送信できませんでした。%{error}"
+guide.access.body:
+  en: "You are logged in. Now let Sumi use the repository for your todos: on the GitHub page, choose “Only select repositories” and pick it."
+  ja: "ログインできました。次に、todoを置くリポジトリを、Sumiが使えるようにしてください。GitHubのページで「Only select repositories」を選んで指定します。"
+guide.access.body_repo:
+  en: "You are logged in. Now let Sumi use %{repo}: on the GitHub page, choose “Only select repositories” and pick %{repo}."
+  ja: "ログインできました。次に、Sumiが %{repo} を使えるようにしてください。GitHubのページで「Only select repositories」を選び、%{repo} を指定します。"
+guide.access.next:
+  en: "Sumi continues when you come back."
+  ja: "許可して戻ると、自動で先へ進みます。"
+guide.access.title:
+  en: "One more step"
+  ja: "あと少しです"
+guide.browser_login:
+  en: "Log in with the browser"
+  ja: "ブラウザでログイン"
+guide.check_again:
+  en: "Check again"
+  ja: "もう一度確認"
+guide.checking.body:
+  en: "Loading…"
+  ja: "読み込んでいます…"
+guide.checking.title:
+  en: "Almost ready"
+  ja: "もうすぐ始められます"
+guide.copy_code:
+  en: "Copy the code"
+  ja: "コードをコピー"
+guide.gh.also:
+  en: "If you use the GitHub CLI, you can log in from the terminal instead."
+  ja: "GitHub CLIを使っているなら、ターミナルでのログインでも始められます。"
+guide.gh.copy:
+  en: "Copy"
+  ja: "コピー"
+guide.gh.install:
+  en: "Get the GitHub CLI"
+  ja: "GitHub CLIを入れる"
+guide.gh.next:
+  en: "Sumi continues when you come back to this window."
+  ja: "済んだらこの画面に戻ると、自動で先へ進みます。"
+guide.gh.only:
+  en: "Run this command in the terminal."
+  ja: "ターミナルで次のコマンドを実行してください。"
+guide.give_access:
+  en: "Allow on GitHub"
+  ja: "GitHubで許可する"
+guide.login_again:
+  en: "Log in again with the browser"
+  ja: "ブラウザでログインし直す"
+guide.missing.body:
+  en: "You are logged in, but %{repo} does not exist or you have no access to it."
+  ja: "ログインはできていますが、%{repo} が見つからないか、見る権限がありません。"
+guide.missing.title:
+  en: "Repository not found"
+  ja: "リポジトリが見つかりません"
+guide.other_account:
+  en: "Use another account"
+  ja: "別のアカウントでログイン"
+guide.other_repo:
+  en: "Choose another repository"
+  ja: "別のリポジトリを選ぶ"
+guide.reopen_page:
+  en: "Open the page again"
+  ja: "ページを開き直す"
+guide.start.body:
+  en: "Your todos are saved as issues in a GitHub repository of yours. Log in to GitHub to begin."
+  ja: "todoは、あなたのGitHubのリポジトリにissueとして保存します。はじめに、GitHubにログインしてください。"
+guide.start.body_repo:
+  en: "Your todos are saved as issues in %{repo} on GitHub. Log in to GitHub to begin."
+  ja: "todoは、GitHubの %{repo} にissueとして保存します。はじめに、GitHubにログインしてください。"
+guide.start.title:
+  en: "Welcome to Sumi"
+  ja: "Sumi へようこそ"
+guide.starting.body:
+  en: "Connecting to GitHub…"
+  ja: "GitHubに接続しています…"
+guide.starting.title:
+  en: "Getting ready to log in"
+  ja: "ログインの準備をしています"
+guide.waiting.body:
+  en: "Paste this code into the GitHub page that opened, then approve. The code is already copied."
+  ja: "開いたGitHubのページに、このコードを貼り付けて承認してください。コードはコピー済みです。"
+guide.waiting.next:
+  en: "Sumi continues once you approve…"
+  ja: "承認されると、自動で先へ進みます…"
+guide.waiting.title:
+  en: "Enter the code in your browser"
+  ja: "ブラウザでコードを入力"
+hint.add:
+  en: "add"
+  ja: "追加"
+hint.back:
+  en: "back"
+  ja: "戻る"
+hint.cancel:
+  en: "cancel"
+  ja: "やめる"
+hint.choose:
+  en: "choose"
+  ja: "これにする"
+hint.done:
+  en: "done"
+  ja: "完了"
+hint.edit:
+  en: "edit"
+  ja: "編集"
+hint.move:
+  en: "move"
+  ja: "移動"
+hint.open:
+  en: "open"
+  ja: "開く"
+hint.reopen:
+  en: "reopen"
+  ja: "再開"
+hint.resend:
+  en: "send again"
+  ja: "再送"
+hint.rewrite:
+  en: "rewrite"
+  ja: "書き直す"
+hint.save:
+  en: "save"
+  ja: "保存"
+hint.select:
+  en: "select"
+  ja: "選ぶ"
+hint.switch:
+  en: "switch"
+  ja: "切替"
+hint.to_inbox:
+  en: "to Inbox"
+  ja: "Inboxへ"
+hint.to_list:
+  en: "to list"
+  ja: "一覧へ"
+hint.to_open:
+  en: "to Open"
+  ja: "Openへ"
+hint.write:
+  en: "write"
+  ja: "書く"
+list.empty:
+  en: "Nothing here"
+  ja: "ありません"
+list.how_to_fix:
+  en: "See how to fix this"
+  ja: "直し方を見る"
+list.loading:
+  en: "Loading…"
+  ja: "読み込み中…"
+list.log_in:
+  en: "Log in"
+  ja: "ログインする"
+list.reload:
+  en: "Reload"
+  ja: "再読み込み"
+list.unavailable:
+  en: "Not loaded yet"
+  ja: "まだ読み込めていません"
+list.unsent:
+  en: "Unsent · Send again"
+  ja: "未送信 · 再送"
+menu.change_repo:
+  en: "Change Repository…"
+  ja: "リポジトリを変える…"
+menu.quit:
+  en: "Quit Sumi"
+  ja: "Sumiを終了"
+repo.list:
+  en: "The list of repositories"
+  ja: "リポジトリの一覧"
+view.done:
+  en: "Done"
+  ja: "完了"

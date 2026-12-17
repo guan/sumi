@@ -35,20 +35,22 @@ jobs:
       - run: ./scripts/bundle-windows.ps1
       - name: The release build stays up for 10 seconds
         run: |
-          $app = Start-Process target/release/sumi.exe -PassThru
+          $app = Start-Process target/Sumi/Sumi.exe -PassThru
           Start-Sleep 10
-          if ($app.HasExited) { throw "sumi exited with $($app.ExitCode)" }
+          if ($app.HasExited) { throw "Sumi exited with $($app.ExitCode)" }
           $app | Stop-Process
       - name: Take screenshots
         run: |
           cargo build --locked --features gpui-kit/driver
-          $commands = "wait 4000", "screenshot guide.png", "quit"
           $env:GPUI_KIT_DRIVER = "stdin"
-          $commands | ./target/debug/sumi.exe
+          foreach ($language in "en", "ja") {
+            $env:SUMI_LANG = $language
+            "wait 4000", "screenshot guide-$language.png", "quit" | ./target/debug/sumi.exe
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             target/*.zip
-            guide.png
+            guide-*.png
           if-no-files-found: error
