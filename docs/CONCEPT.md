@@ -94,5 +94,6 @@ GitHub issueを裏側に使う、個人用の速いtodoアプリ。名前は「�
 - [x] 題名の編集と、ブラウザで開く操作
 - [x] ブラウザでのログインと、ログインしていないときの案内
 - [x] GitHub App（`sumi-todo`、本人専用）を登録し、`src/auth.rs` にClient IDを入れる
+- [x] アイコンを作り、Macの `.app` にまとめる（`scripts/bundle-mac.sh`）
 - [ ] 検索
 - [ ] Windowsの実機で確認する

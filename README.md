@@ -66,6 +66,18 @@ Logging in with the browser uses the `sumi-todo` GitHub App, which can only read
 1. Open the [prefilled registration form](https://github.com/settings/apps/new?name=my-sumi&url=https://github.com/guan/sumi&public=false&webhook_active=false&issues=write), check **Enable Device Flow**, and create the app. No client secret is needed
 2. Put the client ID and the app's name in its URL (`github.com/apps/<name>`) in `CLIENT_ID` and `APP_SLUG` in `src/auth.rs`. Neither is secret
 
+## Install as an app
+
+On a Mac, build `sumi.app` and copy it to Applications:
+
+```bash
+./scripts/bundle-mac.sh && cp -R target/sumi.app /Applications/
+```
+
+The script also makes a zip for releases. The app is not notarized by Apple, so macOS blocks a downloaded copy at first: open it once, then allow it in System Settings > Privacy & Security.
+
+The icon is drawn by `assets/icon.swift`.
+
 ## Development
 
 ```bash

@@ -20,10 +20,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity, FocusHandle,
-    Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::FluentBuilder as _, px, size,
+    Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
 use guide::{Back, GUIDE_CONTEXT, Guide, Login, Proceed};
 use palette::Palette;
@@ -53,7 +53,8 @@ gpui_kit::actions!(
         FocusList,
         ShowInbox,
         ShowOpen,
-        ShowDone
+        ShowDone,
+        Quit
     ]
 );
 
@@ -1396,6 +1397,9 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             bind_keys(cx);
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.set_menus([Menu::new("sumi").items([MenuItem::action("sumiを終了", Quit)])]);
 
             // On macOS the app outlives its last window, so quit explicitly.
             cx.on_window_closed(|cx, _| {
