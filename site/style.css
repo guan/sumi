@@ -50,6 +50,11 @@ h1 { font-size: clamp(40px, 7vw, 78px); line-height: 1.1; letter-spacing: -.025e
 .lead { margin: 22px auto 0; color: #cfcac3; font-size: clamp(17px, 2vw, 20px); text-wrap: balance; }
 .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 34px 0 16px; }
 
+.built { margin-bottom: 14px; font-size: 15px; }
+.built a { display: inline-block; padding: 5px 16px; border: 1px solid var(--line); border-radius: 99px; background: var(--raised); color: var(--muted); text-decoration: none; }
+.built a:hover { background: var(--select); color: var(--text); }
+.built b { color: var(--red); font-weight: 600; }
+
 .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 48px; padding-bottom: 88px; }
 .three h2 { font-size: 19px; margin-bottom: 8px; }
 .three p, .split p { color: var(--muted); }
@@ -108,6 +113,13 @@ h1 { font-size: clamp(40px, 7vw, 78px); line-height: 1.1; letter-spacing: -.025e
 .unsent { display: flex; align-items: center; gap: 12px; padding: 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
 .unsent span { flex: 1; }
 .unsent em { color: var(--red); font-style: normal; font-size: 14px; }
+
+.stack { display: grid; gap: 8px; list-style: none; }
+.stack li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 16px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+.stack b { font-weight: 600; }
+.stack span { color: var(--muted); font-size: 15px; }
+.stack .key { border-color: var(--red); }
+.stack .key b { color: var(--red); }
 
 .install { padding-block: 92px; }
 .install ol { display: grid; grid-template-columns: minmax(0, 760px); gap: 40px; list-style: none; counter-reset: step; }
