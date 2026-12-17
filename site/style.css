@@ -9,11 +9,11 @@
 html { scroll-behavior: smooth; scroll-padding-top: 84px; }
 body {
   margin: 0; background: var(--ground); color: var(--text);
-  font: 17px/1.8 "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", system-ui, sans-serif;
-  -webkit-font-smoothing: antialiased; line-break: strict;
+  font: 18px/1.65 system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
 }
 h1, h2, h3, p, ul, ol, dl, dd { margin: 0; padding: 0; }
-h1, h2, h3 { font-weight: 600; line-height: 1.4; word-break: keep-all; overflow-wrap: anywhere; }
+h1, h2, h3 { font-weight: 600; line-height: 1.25; text-wrap: balance; }
 a { color: inherit; text-underline-offset: 4px; text-decoration-color: var(--ring); }
 a:hover { text-decoration-color: currentColor; }
 :focus-visible { outline: 2px solid var(--red); outline-offset: 3px; border-radius: 6px; }
@@ -46,8 +46,8 @@ nav a:hover { color: var(--text); }
 
 .hero { text-align: center; padding: 52px 0 88px; }
 #brush { display: block; width: 260px; height: 226px; margin: 0 auto 20px; }
-h1 { font-size: clamp(38px, 7.2vw, 76px); line-height: 1.25; letter-spacing: -.01em; }
-.lead { margin: 22px auto 0; color: #cfcac3; font-size: clamp(17px, 2vw, 20px); word-break: keep-all; overflow-wrap: anywhere; }
+h1 { font-size: clamp(40px, 7vw, 78px); line-height: 1.1; letter-spacing: -.025em; }
+.lead { margin: 22px auto 0; color: #cfcac3; font-size: clamp(17px, 2vw, 20px); text-wrap: balance; }
 .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 34px 0 16px; }
 
 .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 48px; padding-bottom: 88px; }
