@@ -70,6 +70,8 @@ pub enum LoadError {
     },
     /// The repository does not exist, or this login may not see it.
     NoAccess(Source),
+    /// The OS did not let us read the saved login.
+    Locked,
     Failed(String),
 }
 
@@ -83,6 +85,7 @@ impl From<AuthError> for LoadError {
     fn from(error: AuthError) -> Self {
         match error {
             AuthError::SignedOut => Self::SignedOut { refused: false },
+            AuthError::Locked => Self::Locked,
             AuthError::Failed(message) => Self::Failed(message),
         }
     }

@@ -488,6 +488,14 @@ impl Sumi {
                     tr!("error.no_access")
                 }
             }
+            LoadError::Locked => {
+                self.block(Guide::Locked);
+                if self.guide.is_some() {
+                    String::new()
+                } else {
+                    tr!("error.login_unreadable")
+                }
+            }
             LoadError::Failed(error) => {
                 // Logged in, so the list can show what went wrong.
                 if self.guide == Some(Guide::Checking) {
@@ -1396,7 +1404,7 @@ impl Render for Sumi {
             )
             .children(self.blocked.as_ref().map(|guide| {
                 let label = match guide {
-                    Guide::NoAccess(_) => tr!("list.how_to_fix"),
+                    Guide::NoAccess(_) | Guide::Locked => tr!("list.how_to_fix"),
                     _ => tr!("list.log_in"),
                 };
                 div().px(px(20.)).pb_2().flex().child(
@@ -2310,6 +2318,41 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
+    }
+
+    #[gpui_kit::test]
+    fn unreadable_login_is_not_retried_uninvited(cx: &mut TestAppContext) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let fetch: Fetch = Arc::new(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => Err(LoadError::Locked),
+            _ => Ok(issues()),
+        });
+        let (sumi, cx) = open_with(fetch, cx);
+        cx.run_until_parked();
+
+        // Closing the question from the OS brings the window back to the front.
+        let before = calls.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+        }
+        assert_eq!((before, calls.load(Ordering::SeqCst)), (1, 1));
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, Some(Guide::Locked));
+            assert!(sumi.error.is_none());
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, Some(Guide::Locked)));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, None);
+            assert_eq!(numbers(sumi, View::Inbox), [3]);
+        });
     }
 
     #[gpui_kit::test]
