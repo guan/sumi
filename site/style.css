@@ -48,6 +48,7 @@ nav a:hover { color: var(--text); }
 #brush { display: block; width: 260px; height: 226px; margin: 0 auto 20px; }
 h1 { font-size: clamp(40px, 7vw, 78px); line-height: 1.1; letter-spacing: -.025em; }
 .lead { margin: 22px auto 0; color: #cfcac3; font-size: clamp(17px, 2vw, 20px); text-wrap: balance; }
+.lead b { color: var(--text); font-weight: 600; }
 .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 34px 0 16px; }
 
 .built { margin-bottom: 14px; font-size: 15px; }

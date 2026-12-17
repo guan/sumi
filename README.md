@@ -1,6 +1,6 @@
 # Sumi
 
-A small, fast todo app for Mac and Windows, backed by GitHub issues. The name comes from the Japanese 済み (*sumi*, "done") and 墨 (*sumi*, "ink").
+A small, fast todo app for developers, backed by GitHub issues, for Mac and Windows. The name comes from the Japanese 済み (*sumi*, "done") and 墨 (*sumi*, "ink").
 Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
 [Website](https://guan.github.io/sumi/) · [Download](https://github.com/guan/sumi/releases/latest)
