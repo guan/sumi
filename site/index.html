@@ -76,6 +76,7 @@
       <div><dt><kbd>m</kbd></dt><dd>Move between Inbox and Open</dd></div>
       <div><dt><kbd>e</kbd></dt><dd>Edit the title in place</dd></div>
       <div><dt><kbd>o</kbd></dt><dd>Open the issue in the browser</dd></div>
+      <div><dt><kbd>Enter</kbd></dt><dd>Move into the page next to the list</dd></div>
       <div><dt><kbd>n</kbd></dt><dd>Write a new todo</dd></div>
       <div><dt><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></dt><dd>Switch between Inbox, Open and Done</dd></div>
     </dl>
@@ -108,7 +109,7 @@
   <section class="wrap split flip" id="gpui">
     <div>
       <h2>Native, built with GPUI</h2>
-      <p>Sumi is written in Rust with <a href="https://gpui.rs/">GPUI</a>, the UI framework from the creators of the Zed editor. It draws its window on the GPU, with no browser inside.</p>
+      <p>Sumi is written in Rust with <a href="https://gpui.rs/">GPUI</a>, the UI framework from the creators of the Zed editor. It draws the window and the list on the GPU. Only the page next to the list is a web view, the one your system already has.</p>
       <p>The input and other controls come from <a href="https://github.com/longbridge/gpui-kit">GPUI Kit</a>.</p>
     </div>
     <ol class="stack" aria-label="What Sumi is built on, from top to bottom">

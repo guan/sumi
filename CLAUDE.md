@@ -17,7 +17,7 @@ GitHub issueを裏側に使う、個人用の速いtodoデスクトップアプ�
 
 ## 注意
 
-- UIは `gpui-kit` だけに依存する。GPUI本体も `gpui_kit::` から使い、`gpui` を直接追加しない
+- UIは `gpui-kit` だけに依存する。GPUI本体も `gpui_kit::` から使い、`gpui` を直接追加しない。例外は右側のGitHubのページ（`src/web/`）で、Macは `objc2-web-kit`、Windowsは `wry` を使う
 - `gpui-kit` は新しく、学習済みの知識や古い記事（`gpui-component` 時代のもの）と違うことがある。APIは `~/.cargo/registry/src/*/gpui-kit-*` などのソースか、公式リポジトリの `examples/` で確かめる
 - 対象はMacとWindows。片方でしか動かないコードは `cfg` で分ける
 - 画面の動作は `#[gpui_kit::test]` で確認できる。見た目はdriver機能の撮影（READMEの「Development」）で、日本語入力は実機で確認する

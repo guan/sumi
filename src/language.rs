@@ -1,13 +1,24 @@
-/// Languages in `locales/app.yml`.
-const LANGUAGES: [&str; 2] = ["en", "ja"];
+/// Languages in `locales/app.yml`, with their own names.
+pub const LANGUAGES: [(&str, &str); 2] = [("en", "English"), ("ja", "日本語")];
 
-/// `SUMI_LANG` if set, or else the first language set in the OS that the app has.
-pub fn current() -> &'static str {
-    choose(
+/// Whether `SUMI_LANG` is set, which wins over the settings.
+pub fn pinned() -> bool {
+    std::env::var("SUMI_LANG").is_ok_and(|language| !language.is_empty())
+}
+
+/// Switches to `SUMI_LANG` if set, then the language from the settings, and then the first one set
+/// in the OS that the app has.
+pub fn apply(chosen: Option<&str>) {
+    let language = choose(
         std::env::var("SUMI_LANG")
             .into_iter()
+            .chain(chosen.map(Into::into))
             .chain(sys_locale::get_locales()),
-    )
+    );
+    // All tests share the language, so none may change it.
+    if !cfg!(test) {
+        rust_i18n::set_locale(language);
+    }
 }
 
 fn choose(preferred: impl IntoIterator<Item = String>) -> &'static str {
@@ -15,7 +26,8 @@ fn choose(preferred: impl IntoIterator<Item = String>) -> &'static str {
         .into_iter()
         .find_map(|locale| {
             let language = locale.split(['-', '_', '.']).next()?.to_lowercase();
-            LANGUAGES.into_iter().find(|known| *known == language)
+            let mut known = LANGUAGES.into_iter().map(|(code, _)| code);
+            known.find(|known| *known == language)
         })
         .unwrap_or("en")
 }
@@ -42,7 +54,10 @@ mod tests {
             include_str!("github.rs"),
             include_str!("guide.rs"),
             include_str!("main.rs"),
+            include_str!("settings.rs"),
             include_str!("storage.rs"),
+            include_str!("web.rs"),
+            include_str!("web/prefetch.rs"),
         ]
         .concat();
         let placeholders = |text: &str| {
@@ -70,7 +85,7 @@ mod tests {
         }
         for (key, translations) in &texts {
             let languages: Vec<_> = translations.iter().map(|(language, _)| *language).collect();
-            assert_eq!(languages, LANGUAGES, "{key}");
+            assert_eq!(languages, LANGUAGES.map(|(code, _)| code), "{key}");
             for (_, text) in translations {
                 assert_eq!(placeholders(text), placeholders(translations[0].1), "{key}");
             }

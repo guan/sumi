@@ -8,8 +8,21 @@ Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge
 You can list, add, edit, complete and reopen todos, and move them between Inbox and Open. Every change goes straight to GitHub: adding creates an issue with the `inbox` label, moving to Open removes that label, and completing closes the issue.
 A todo that could not be sent is marked as unsent and kept on disk until you resend it.
 The last list is cached on disk (titles and labels, not bodies), so it appears immediately at startup and stays readable while GitHub is unreachable.
-On the first run you choose the repository that holds your todos, and Cmd-, (Ctrl-, on Windows) changes it later. The `SUMI_REPO` environment variable (`owner/name`) overrides that choice.
+In a window at least 800 points wide, the GitHub page of the selected todo is shown next to the list. See [The page next to the list](#the-page-next-to-the-list).
+On the first run you choose the repository that holds your todos, and the settings (Cmd-, or Ctrl-, on Windows) change it later. The `SUMI_REPO` environment variable (`owner/name`) overrides that choice.
 See [docs/CONCEPT.md](docs/CONCEPT.md) (in Japanese) for the concept and design decisions.
+
+## The page next to the list
+
+This is the real GitHub page, in the web view of the OS (WebKit on a Mac, WebView2 on Windows). `Enter` moves the keyboard into it, `Esc` returns to the list, and `r` refreshes it.
+
+- For a private repository, log in to GitHub there once. The web view has its own login: Sumi never gives it the token used for the list
+- The last five pages stay open, so going back to one is immediate
+- The web view also keeps pages on disk. A page is loaded again when GitHub says that the todo has changed, or when you refresh it. Windows always asks GitHub whether its copy is current
+- The list is read again at the start, with its reload button, and when you come back to the window after 5 minutes or more. A page with a comment that you have not sent yet is left alone until you send or clear it
+- On a Mac, the pages of all open todos are read ahead, four at a time, after the list has loaded. The line at the bottom of the window shows the progress. Pages that have not changed are skipped. As with any visit, GitHub may mark notifications about those issues as read
+- The header, the repository tabs and the footer of GitHub are hidden on issues. Other pages keep them
+- Links to other sites open in your browser
 
 ## Install with Cargo
 
@@ -23,7 +36,13 @@ Then run `sumi`. This needs the Command Line Tools on a Mac, or the Visual Studi
 
 ## Languages
 
-Sumi is in English and Japanese, and follows the language set in the OS. On a Mac you can also set it for Sumi alone in System Settings > General > Language & Region > Applications. The `SUMI_LANG` environment variable (`en` or `ja`) overrides both.
+Sumi is in English and Japanese, and follows the language set in the OS unless you choose one in the settings. The `SUMI_LANG` environment variable (`en` or `ja`) overrides both.
+
+The settings (Cmd-, or Ctrl-,) also have the theme: system, light or dark. GitHub pages follow it if your GitHub theme is set to sync with the system. The rest of the settings:
+
+- Text size, for the list and the GitHub pages
+- Reading pages ahead, on or off (Mac only)
+- Account: log in with another one, or log out. Logging out removes the login, the login of the page next to the list, and the saved lists and pages. Todos that were not sent yet stay. A login of the GitHub CLI itself is left alone, but not used until you ask for it
 
 To add a language, add its texts to `locales/app.yml`, its code to `LANGUAGES` in `src/language.rs`, and, for the Mac, `CFBundleLocalizations` in `scripts/bundle-mac.sh`. The tests check that nothing is missing.
 
@@ -57,13 +76,21 @@ The first build takes a while because it compiles every dependency. Later builds
 
 - [ ] A window titled "Sumi" opens, in the language set in the OS
 - [ ] Issues appear under Inbox / Open / Done, and the reload button fetches them again
+- [ ] Coming back to the window after 5 minutes fetches them too, and keeps a half written comment in the page
 - [ ] From the second start on, the previous list appears immediately and is then updated
 - [ ] `Esc` moves to the list, `j` / `k` move the selection, `1` / `2` / `3` switch views, and `n` returns to the input
 - [ ] `x` or a click on the circle completes a todo, and reopens it in the Done view
 - [ ] `m` moves a todo from Inbox to Open, and back
 - [ ] Without a login, the guide appears, and the list follows after logging in with the browser or `gh auth login`
-- [ ] The first run asks for a repository, warns about public ones, and remembers the choice. Cmd-, changes it
+- [ ] The first run asks for a repository, warns about public ones, and remembers the choice. The settings (Cmd-,) change it
+- [ ] The theme and language in the settings apply at once and are kept after a restart. The title bar and the page follow the theme
+- [ ] The text size changes the list and the page
+- [ ] After logging out, the guide stays, also after a restart, and the page asks for a login again
 - [ ] `e` edits the title in place (`Enter` saves, `Esc` cancels), including through the IME, and `o` opens the issue in the browser
+- [ ] The page of the selected todo appears on the right, after logging in there once. `Enter`, `Esc` and `r` work, and Cmd-C and Cmd-V work in its text fields
+- [ ] Going back to a page is immediate, and after a restart an unchanged page appears without waiting for GitHub (on a Mac)
+- [ ] On a Mac, a line at the bottom shows pages being read ahead, and disappears when done
+- [ ] In a narrow window, only the list is shown
 - [ ] An added todo appears in the Inbox, and `#dev` becomes a label if the repository has it
 - [ ] With the network off, an added todo is marked as unsent, survives a restart, and can be resent with `Enter` or edited with `e`
 - [ ] The colors follow the system light / dark appearance
