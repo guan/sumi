@@ -20,6 +20,9 @@ pub struct Issue {
     pub title: String,
     pub state: State,
     pub closed_at: Option<String>,
+    /// Changes with comments too, so it tells whether the page is still current.
+    #[serde(default)]
+    pub updated_at: Option<String>,
     pub labels: Vec<Label>,
     /// Not cached: it is only compared with drafts, right after fetching.
     #[serde(skip_serializing)]

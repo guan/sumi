@@ -20,31 +20,42 @@ mod guide;
 mod language;
 mod palette;
 mod pending;
+mod settings;
 mod storage;
+mod web;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use auth::Source;
 use drafts::Draft;
 use github::{Edit, EditError, Issue, LoadError, Repo, SendError, State};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _, Theme,
+    ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit::{
     Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity, FocusHandle,
-    Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem,
-    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder as _, px, relative, size,
 };
-use guide::{
-    Back, CHOOSE_CONTEXT, ChangeRepo, GUIDE_CONTEXT, Guide, Login, NextRepo, PreviousRepo, Proceed,
-};
+use guide::{Back, CHOOSE_CONTEXT, GUIDE_CONTEXT, Guide, Login, NextRepo, PreviousRepo, Proceed};
 use palette::Palette;
 use pending::Pending;
+use settings::{
+    AccountAction, NextSetting, NextValue, OpenSettings, Preferences, PreviousSetting,
+    PreviousValue, SETTINGS_CONTEXT, SavePreferences, Setting, dp,
+};
 use uuid::Uuid;
+use web::{OpenPage, PAGE_CONTEXT, Pages, RefreshPage};
 
 /// Label for todos that have not been triaged yet.
 const INBOX_LABEL: &str = "inbox";
@@ -59,7 +70,7 @@ gpui_kit::actions!(
     [
         ToggleDone,
         ToggleInbox,
-        Resend,
+        Enter,
         EditSelected,
         CancelEdit,
         OpenInBrowser,
@@ -88,9 +99,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, list),
         KeyBinding::new("x", ToggleDone, list),
         KeyBinding::new("m", ToggleInbox, list),
-        KeyBinding::new("enter", Resend, list),
+        KeyBinding::new("enter", Enter, list),
         KeyBinding::new("e", EditSelected, list),
         KeyBinding::new("o", OpenInBrowser, list),
+        KeyBinding::new("r", RefreshPage, list),
         KeyBinding::new("n", FocusInput, list),
         KeyBinding::new("1", ShowInbox, list),
         KeyBinding::new("2", ShowOpen, list),
@@ -98,10 +110,18 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextRepo, choosing),
         KeyBinding::new("up", PreviousRepo, choosing),
         KeyBinding::new("escape", Back, choosing),
-        KeyBinding::new(CHANGE_REPO_KEY, ChangeRepo, None),
+        KeyBinding::new(SETTINGS_KEY, OpenSettings, None),
+        KeyBinding::new("down", NextSetting, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("j", NextSetting, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("up", PreviousSetting, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("k", PreviousSetting, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("right", NextValue, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("left", PreviousValue, Some(SETTINGS_CONTEXT)),
         KeyBinding::new("enter", Proceed, Some(GUIDE_CONTEXT)),
         KeyBinding::new("escape", Back, Some(GUIDE_CONTEXT)),
         KeyBinding::new("escape", CancelEdit, Some("EditTitle > Input")),
+        KeyBinding::new("escape", FocusList, Some(PAGE_CONTEXT)),
+        KeyBinding::new(REFRESH_KEY, RefreshPage, Some(PAGE_CONTEXT)),
         KeyBinding::new("escape", FocusList, input),
         KeyBinding::new("down", FocusList, input),
     ]);
@@ -121,13 +141,20 @@ const RELOAD: &str = "icons/refresh-cw.svg";
 
 /// How long a completed todo stays in place, showing its seal.
 const SEAL_TIME: Duration = Duration::from_millis(650);
+/// How old the list may be when the user comes back to the window.
+const RELOAD_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long quitting may wait for changes that are still being sent.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-const CHANGE_REPO_KEY: &str = if cfg!(target_os = "macos") {
+const SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-,"
 } else {
     "ctrl-,"
+};
+const REFRESH_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-r"
+} else {
+    "ctrl-r"
 };
 const QUIT_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-q"
@@ -141,6 +168,9 @@ type Remember = Arc<dyn Fn(&str) -> Result<(), String>>;
 type Repos = Arc<dyn Fn() -> Result<(Vec<Repo>, Source), LoadError> + Send + Sync>;
 type Apply = Arc<dyn Fn(&str, u64, &Edit) -> Result<(), EditError> + Send + Sync>;
 type Create = Arc<dyn Fn(&str, &Draft) -> Result<Issue, SendError> + Send + Sync>;
+
+/// Removes what the account could see: the files here, and all that the web views kept.
+type ForgetData = Rc<dyn Fn(Option<Rc<dyn web::Page>>, &mut gpui_kit::App)>;
 
 #[derive(Clone)]
 struct Backend {
@@ -158,6 +188,9 @@ struct Backend {
     apply: Apply,
     login: Login,
     pending: Pending,
+    open_page: OpenPage,
+    save_preferences: SavePreferences,
+    forget_data: ForgetData,
 }
 
 /// Edits made here that a running reload may not know about yet.
@@ -307,6 +340,8 @@ struct Sumi {
     cached: bool,
     view: View,
     loading: bool,
+    /// When the list was last read from GitHub.
+    loaded_at: Option<SystemTime>,
     error: Option<SharedString>,
     /// A problem found at startup. Unlike `error`, it stays until the app is closed.
     startup_error: Option<SharedString>,
@@ -328,15 +363,32 @@ struct Sumi {
     /// The guide was on screen, so the keyboard has to go back to the input.
     guided: bool,
     login_task: Option<Task<()>>,
+    pages: Pages,
+    preferences: Preferences,
+    /// The highlighted row in the settings.
+    setting: Setting,
+    /// What the settings cover, if not the list.
+    before_settings: Option<Guide>,
+    /// The highlighted button for the account in the settings.
+    account_action: AccountAction,
+    /// Logging in to replace the account in use.
+    switching: bool,
     _subscriptions: [Subscription; 5],
 }
 
 impl Sumi {
-    fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        backend: Backend,
+        preferences: Preferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("add.placeholder")));
-        Theme::sync_system_appearance(Some(window), cx);
-        let appearance = cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+        settings::apply_look(&preferences, Some(window), cx);
+        let appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.preferences.appearance.is_none() {
+                settings::apply_look(&this.preferences.clone(), Some(window), cx);
+            }
         });
         let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => this.add(window, cx),
@@ -360,6 +412,7 @@ impl Sumi {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.check_again(cx);
+                this.reload_if_old(cx);
             }
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -377,6 +430,7 @@ impl Sumi {
             issues: None,
             view: View::Inbox,
             loading: false,
+            loaded_at: None,
             error: None,
             startup_error: None,
             backend,
@@ -392,10 +446,21 @@ impl Sumi {
             choice: 0,
             opened: 0,
             login_task: None,
+            pages: Pages::default(),
+            preferences,
+            setting: Setting::default(),
+            before_settings: None,
+            account_action: AccountAction::default(),
+            switching: false,
             _subscriptions: [appearance, enter, title_enter, activation, repo_enter],
         };
         this.open_repo();
-        this.reload(cx);
+        if this.preferences.logged_out {
+            this.guide = Some(Guide::Start);
+            this.blocked = Some(Guide::Start);
+        } else {
+            this.reload(cx);
+        }
         this
     }
 
@@ -409,6 +474,7 @@ impl Sumi {
         };
         self.issues = dir.and_then(storage::load_cache);
         self.cached = self.issues.is_some();
+        self.pages = Pages::load(dir);
         self.created.clear();
         self.changes.clear();
         self.editing = None;
@@ -417,7 +483,26 @@ impl Sumi {
         self.view = View::Inbox;
         self.selected = [0; 3];
         self.loading = false;
+        self.loaded_at = None;
         self.opened += 1;
+    }
+
+    /// Catches up with changes made elsewhere when the user comes back to the window.
+    fn reload_if_old(&mut self, cx: &mut Context<Self>) {
+        // While a guide is up or the login has a problem, `check_again` decides. Reading the login
+        // again could make macOS ask for permission each time.
+        if self.guide.is_some() || self.blocked.is_some() || self.preferences.logged_out {
+            return;
+        }
+        // Unlike `Instant`, this goes on while the computer sleeps. A clock that was set back
+        // gives an error, which counts as old.
+        let recent = self
+            .loaded_at
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age < RELOAD_AFTER);
+        if !recent {
+            self.reload(cx);
+        }
     }
 
     /// Refetches the list in the background. On failure, keeps the current list and shows the error.
@@ -444,7 +529,7 @@ impl Sumi {
                 match result {
                     Ok(issues) => {
                         // Choosing another repository goes on undisturbed.
-                        if this.guide != Some(Guide::Choose) {
+                        if !matches!(this.guide, Some(Guide::Choose | Guide::Settings)) {
                             this.guide = None;
                         }
                         this.blocked = None;
@@ -453,6 +538,8 @@ impl Sumi {
                         this.created.clear();
                         this.cached = false;
                         this.save_cache();
+                        this.loaded_at = Some(SystemTime::now());
+                        this.pages.check = true;
                     }
                     Err(error) => this.cannot_load(error),
                 }
@@ -722,6 +809,7 @@ impl Sumi {
                         }
                     }
                 }
+                let sent = result.is_ok();
                 match result {
                     Ok(()) => {}
                     Err(EditError::Failed(error)) => {
@@ -743,6 +831,9 @@ impl Sumi {
                             this.reopen_title(number, latest, to, window, cx);
                         }
                     }
+                }
+                if sent {
+                    this.page_outdated(number, window, cx);
                 }
                 this.save_cache();
                 this.forget_settled(number);
@@ -1037,9 +1128,12 @@ impl Sumi {
         self.drafts.iter().find(|draft| draft.id == id)
     }
 
-    fn resend_selected(&mut self, _: &Resend, _: &mut Window, cx: &mut Context<Self>) {
+    /// Sends an unsent todo again, or moves into the page of any other.
+    fn enter_selected(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_draft().map(|draft| draft.id) {
             self.send(id, cx);
+        } else if Self::has_room_for_page(window) {
+            self.enter_page(window, cx);
         }
     }
 
@@ -1072,8 +1166,8 @@ fn render_mark(mark: Mark, colors: Palette) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .size(px(18.))
-        .mt(px(1.));
+        .size(dp(18.))
+        .mt(dp(1.));
     match mark {
         Mark::Draft { .. } => shape
             .rounded_full()
@@ -1092,9 +1186,9 @@ fn render_mark(mark: Mark, colors: Palette) -> impl IntoElement {
             "seal",
             Animation::new(Duration::from_millis(160)),
             // Pressed down onto the page: starts large and settles.
-            |seal, delta| seal.size(px(26. - 8. * delta)),
+            |seal, delta| seal.size(dp(26. - 8. * delta)),
         )),
-        Mark::Done => shape.child(render_seal(colors.ring, colors).size(px(18.))),
+        Mark::Done => shape.child(render_seal(colors.ring, colors).size(dp(18.))),
     }
 }
 
@@ -1109,7 +1203,7 @@ fn render_seal(color: Hsla, colors: Palette) -> Div {
         .bg(color)
         .child(
             Icon::new(AppIcon(CHECK))
-                .size(px(13.))
+                .size(dp(13.))
                 .text_color(colors.background),
         )
 }
@@ -1124,9 +1218,12 @@ fn render_hint(keys: &'static str, label: String, colors: Palette) -> impl IntoE
 
 impl Sumi {
     /// The keys that work right now.
-    fn hints(&self, in_list: bool) -> Vec<(&'static str, String)> {
+    fn hints(&self, in_list: bool, in_page: bool, wide: bool) -> Vec<(&'static str, String)> {
         if self.editing.is_some() {
             return vec![("enter", tr!("hint.save")), ("esc", tr!("hint.cancel"))];
+        }
+        if in_page {
+            return vec![("esc", tr!("hint.to_list"))];
         }
         if !in_list {
             return vec![("enter", tr!("hint.add")), ("esc", tr!("hint.to_list"))];
@@ -1145,6 +1242,12 @@ impl Sumi {
                 View::Done => hints.push(("x", tr!("hint.reopen"))),
             }
             hints.extend([("e", tr!("hint.edit")), ("o", tr!("hint.open"))]);
+            if wide {
+                hints.extend([
+                    ("enter", tr!("hint.to_page")),
+                    ("r", tr!("hint.refresh_page")),
+                ]);
+            }
         }
         hints.extend([("n", tr!("hint.write")), ("1 2 3", tr!("hint.switch"))]);
         hints
@@ -1170,7 +1273,7 @@ impl Sumi {
             .px_2()
             .py_1()
             .rounded(px(6.))
-            .text_size(px(13.))
+            .text_size(dp(13.))
             .text_color(if selected { colors.text } else { colors.muted })
             .when(selected, |tab| tab.bg(colors.selection))
             .hover(|tab| tab.text_color(colors.text))
@@ -1199,10 +1302,10 @@ impl Sumi {
             .flex()
             .flex_none()
             .items_start()
-            .gap(px(10.))
-            .px(px(10.))
-            .py(px(7.))
-            .when(starts_group, |row| row.mt(px(10.)))
+            .gap(dp(10.))
+            .px(dp(10.))
+            .py(dp(7.))
+            .when(starts_group, |row| row.mt(dp(10.)))
             .rounded(px(6.))
             .when(selected, |row| row.bg(colors.selection))
             .child(
@@ -1232,7 +1335,7 @@ impl Sumi {
                         .min_w_0()
                         // The input is taller than a line. Centering it in one keeps the row
                         // from moving when editing starts.
-                        .h(px(20.))
+                        .h(dp(20.))
                         .flex()
                         .items_center()
                         .child(Input::new(&self.title_input).appearance(false).p_0()),
@@ -1254,7 +1357,7 @@ impl Sumi {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(12.))
+                    .text_size(dp(12.))
                     .text_color(colors.muted)
                     .child(row.labels),
             )
@@ -1271,7 +1374,7 @@ impl Sumi {
                             this.send(id, cx);
                         }))
                         .flex_none()
-                        .text_size(px(12.))
+                        .text_size(dp(12.))
                         .text_color(colors.vermilion)
                         .child(tr!("list.unsent")),
                 )
@@ -1300,6 +1403,7 @@ impl Render for Sumi {
                 window.focus(&self.guide_focus, cx);
             }
             self.guided = true;
+            self.pages.hide();
             return self.render_guide(&guide, colors, cx).into_any_element();
         }
         if std::mem::take(&mut self.guided) {
@@ -1316,12 +1420,26 @@ impl Render for Sumi {
                 (None, true) => tr!("list.loading"),
                 (None, false) => tr!("list.unavailable"),
             };
-            div().p(px(10.)).text_color(colors.muted).child(text)
+            div().p(dp(10.)).text_color(colors.muted).child(text)
         });
+        let wide = Self::has_room_for_page(window);
+        if wide {
+            if self.list_focus.is_focused(window) {
+                self.follow_selection(window, cx);
+            }
+            if std::mem::take(&mut self.pages.check) {
+                self.update_shown_page(window, cx);
+                self.start_prefetch(window, cx);
+            }
+        } else {
+            if self.pages.is_focused(window, cx) {
+                window.focus(&self.list_focus, cx);
+            }
+            self.pages.hide();
+        }
+        let in_page = self.pages.is_focused(window, cx);
         // While typing, no row is selected and every row stays on one line.
-        let selected = self
-            .list_focus
-            .is_focused(window)
+        let selected = (in_page || self.list_focus.is_focused(window))
             .then_some(self.selected[self.view as usize]);
         let mut after_priority = false;
         let mut elements = Vec::with_capacity(rows.len());
@@ -1345,22 +1463,23 @@ impl Render for Sumi {
             .size_full()
             .bg(colors.background)
             .text_color(colors.text)
-            .text_size(px(14.))
-            .line_height(px(20.))
+            .text_size(dp(14.))
+            .line_height(dp(20.))
             .on_action(cx.listener(Self::change_repo))
+            .on_action(cx.listener(Self::open_settings))
             .child(
                 div()
                     .key_context(ADD_CONTEXT)
                     .on_action(cx.listener(Self::focus_list))
                     .h_flex()
                     .gap_1()
-                    .px(px(20.))
+                    .px(dp(20.))
                     .py_1()
                     .border_b_1()
                     .border_color(colors.line)
                     .child(
                         Icon::new(AppIcon(PLUS))
-                            .size(px(18.))
+                            .size(dp(18.))
                             .text_color(colors.muted),
                     )
                     .child(
@@ -1371,101 +1490,135 @@ impl Render for Sumi {
             )
             .child(
                 div()
-                    .h_flex()
-                    .gap(px(2.))
-                    .px_3()
-                    .pt(px(10.))
-                    .pb(px(6.))
-                    .children(View::ALL.map(|view| self.render_tab(view, colors, cx)))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("reload")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(AppIcon(RELOAD)).text_color(colors.muted))
-                            .tooltip(tr!("list.reload"))
-                            .loading(self.loading)
-                            .disabled(self.loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                    ),
-            )
-            .children(
-                [&self.startup_error, &self.error]
-                    .into_iter()
-                    .flatten()
-                    .map(|error| {
-                        div()
-                            .px(px(20.))
-                            .pb_2()
-                            .text_size(px(13.))
-                            .text_color(colors.vermilion)
-                            .child(error.clone())
-                    }),
-            )
-            .children(self.blocked.as_ref().map(|guide| {
-                let label = match guide {
-                    Guide::NoAccess(_) | Guide::Locked => tr!("list.how_to_fix"),
-                    _ => tr!("list.log_in"),
-                };
-                div().px(px(20.)).pb_2().flex().child(
-                    Button::new("show-guide")
-                        .outline()
-                        .small()
-                        .label(label)
-                        .on_click(cx.listener(|this, _, _, cx| this.show_blocked(cx))),
-                )
-            }))
-            .child(
-                div()
-                    .id(("list", self.view as usize))
-                    // While editing, keys like `j` are text.
-                    .when(self.editing.is_none(), |list| {
-                        list.key_context(LIST_CONTEXT)
-                    })
-                    .track_focus(&self.list_focus)
-                    .on_action(cx.listener(Self::select_next))
-                    .on_action(cx.listener(Self::select_previous))
-                    .on_action(cx.listener(Self::toggle_done_selected))
-                    .on_action(cx.listener(Self::toggle_inbox_selected))
-                    .on_action(cx.listener(Self::resend_selected))
-                    .on_action(cx.listener(Self::edit_selected))
-                    .on_action(cx.listener(Self::open_selected))
-                    .on_action(cx.listener(Self::focus_input))
-                    .on_action(cx.listener(|this, _: &ShowInbox, window, cx| {
-                        this.show(View::Inbox, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &ShowOpen, window, cx| {
-                        this.show(View::Open, window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &ShowDone, window, cx| {
-                        this.show(View::Done, window, cx)
-                    }))
-                    .v_flex()
+                    .flex()
                     .flex_1()
                     .min_h_0()
-                    .px(px(10.))
-                    .pb_2()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll[self.view as usize])
-                    .children(placeholder)
-                    .children(elements),
+                    .child(
+                        div()
+                            .v_flex()
+                            .h_full()
+                            .when(!wide, |list| list.w_full())
+                            .when(wide, |list| {
+                                list.flex_none().w(relative(0.38)).max_w(dp(560.))
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .gap(dp(2.))
+                                    .px_3()
+                                    .pt(dp(10.))
+                                    .pb(dp(6.))
+                                    .children(
+                                        View::ALL.map(|view| self.render_tab(view, colors, cx)),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("reload")
+                                            .ghost()
+                                            .small()
+                                            .icon(
+                                                Icon::new(AppIcon(RELOAD)).text_color(colors.muted),
+                                            )
+                                            .tooltip(tr!("list.reload"))
+                                            .loading(self.loading)
+                                            .disabled(self.loading)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.reload(cx)),
+                                            ),
+                                    ),
+                            )
+                            .children(
+                                [&self.startup_error, &self.error]
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|error| {
+                                        div()
+                                            .px(dp(20.))
+                                            .pb_2()
+                                            .text_size(dp(13.))
+                                            .text_color(colors.vermilion)
+                                            .child(error.clone())
+                                    }),
+                            )
+                            .children(self.blocked.as_ref().map(|guide| {
+                                let label = match guide {
+                                    Guide::NoAccess(_) | Guide::Locked => tr!("list.how_to_fix"),
+                                    _ => tr!("list.log_in"),
+                                };
+                                div().px(dp(20.)).pb_2().flex().child(
+                                    Button::new("show-guide")
+                                        .outline()
+                                        .small()
+                                        .label(label)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.show_blocked(cx)),
+                                        ),
+                                )
+                            }))
+                            .child(
+                                div()
+                                    .id(("list", self.view as usize))
+                                    // While editing, keys like `j` are text.
+                                    .when(self.editing.is_none(), |list| {
+                                        list.key_context(LIST_CONTEXT)
+                                    })
+                                    .track_focus(&self.list_focus)
+                                    .on_action(cx.listener(Self::select_next))
+                                    .on_action(cx.listener(Self::select_previous))
+                                    .on_action(cx.listener(Self::toggle_done_selected))
+                                    .on_action(cx.listener(Self::toggle_inbox_selected))
+                                    .on_action(cx.listener(Self::enter_selected))
+                                    .on_action(cx.listener(Self::edit_selected))
+                                    .on_action(cx.listener(Self::open_selected))
+                                    .on_action(cx.listener(Self::focus_input))
+                                    .on_action(cx.listener(Self::refresh_page))
+                                    .on_action(cx.listener(|this, _: &ShowInbox, window, cx| {
+                                        this.show(View::Inbox, window, cx)
+                                    }))
+                                    .on_action(cx.listener(|this, _: &ShowOpen, window, cx| {
+                                        this.show(View::Open, window, cx)
+                                    }))
+                                    .on_action(cx.listener(|this, _: &ShowDone, window, cx| {
+                                        this.show(View::Done, window, cx)
+                                    }))
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px(dp(10.))
+                                    .pb_2()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll[self.view as usize])
+                                    .children(placeholder)
+                                    .children(elements),
+                            ),
+                    )
+                    .when(wide, |row| row.child(self.render_page(colors, window, cx))),
             )
             .child(
                 div()
                     .flex()
                     .gap_4()
-                    .px(px(20.))
+                    .px(dp(20.))
                     .py_2()
                     .border_t_1()
                     .border_color(colors.line)
-                    .text_size(px(12.))
+                    .text_size(dp(12.))
                     .text_color(colors.muted)
                     .children(
-                        self.hints(selected.is_some())
+                        self.hints(selected.is_some(), in_page, wide)
                             .into_iter()
                             .map(|(keys, label)| render_hint(keys, label, colors)),
-                    ),
+                    )
+                    .children(self.pages.prefetch.progress().map(|(done, total)| {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .justify_end()
+                            .whitespace_nowrap()
+                            .child(tr!("page.prefetch", done = done, total = total))
+                    })),
             )
+            .child(self.render_prefetch(colors))
             .into_any_element()
     }
 }
@@ -1475,15 +1628,12 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            rust_i18n::set_locale(language::current());
+            let preferences = storage::load_preferences();
+            language::apply(preferences.language.as_deref());
             bind_keys(cx);
             cx.bind_keys([KeyBinding::new(QUIT_KEY, Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus([Menu::new("Sumi").items([
-                MenuItem::action(tr!("menu.change_repo"), ChangeRepo),
-                MenuItem::separator(),
-                MenuItem::action(tr!("menu.quit"), Quit),
-            ])]);
+            settings::set_menus(cx);
 
             // On macOS the app outlives its last window, so quit explicitly.
             cx.on_window_closed(|cx, _| {
@@ -1494,7 +1644,7 @@ fn main() {
             .detach();
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(640.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(760.)), cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Sumi".into()),
                     ..Default::default()
@@ -1518,6 +1668,12 @@ fn main() {
                 apply: Arc::new(github::edit),
                 login: Login::github(),
                 pending: Pending::default(),
+                open_page: Rc::new(web::open),
+                save_preferences: Arc::new(storage::save_preferences),
+                forget_data: Rc::new(|page, cx| {
+                    storage::forget_caches();
+                    web::forget(page, cx);
+                }),
             };
             // GPUI gives quit handlers only 200 ms, so block here until changes are sent.
             let pending = backend.pending.clone();
@@ -1528,7 +1684,7 @@ fn main() {
             .detach();
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut sumi = Sumi::new(backend, window, cx);
+                    let mut sumi = Sumi::new(backend, preferences, window, cx);
                     sumi.startup_error = sumi.startup_error.or(setting_error.map(Into::into));
                     sumi
                 })
@@ -1541,6 +1697,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guide::ChangeRepo;
+    use std::cell::{Cell, RefCell};
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1548,6 +1706,7 @@ mod tests {
 
     use auth::Poll;
     use gpui_kit::{TestAppContext, VisualTestContext, component::Root};
+    use web::{Load, Page, Purpose, Report};
 
     fn open(cx: &mut TestAppContext) -> (Entity<Sumi>, &mut VisualTestContext) {
         open_with(Arc::new(|_| Ok(Vec::new())), cx)
@@ -1572,6 +1731,7 @@ mod tests {
             begin: Arc::new(|| Err("失敗".into())),
             poll: Arc::new(|_| Poll::Pending),
             forget: Arc::new(|| {}),
+            source: Arc::new(|| Some(Source::Browser)),
         }
     }
 
@@ -1612,6 +1772,9 @@ mod tests {
             apply,
             login: no_login(),
             pending: Pending::default(),
+            open_page: Rc::new(|_, _, _| Err("失敗".into())),
+            save_preferences: Arc::new(|_| Ok(())),
+            forget_data: Rc::new(|_, _| {}),
         };
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1619,7 +1782,7 @@ mod tests {
         });
         let mut sumi = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Sumi::new(backend, window, cx));
+            let view = cx.new(|cx| Sumi::new(backend, Preferences::default(), window, cx));
             sumi = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -2240,6 +2403,7 @@ mod tests {
                 }
             }),
             forget: Arc::new(|| {}),
+            source: Arc::new(|| None),
         };
         let (sumi, cx) = open_signed_out(login, access.clone(), cx);
         sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, Some(Guide::Start)));
@@ -2293,6 +2457,7 @@ mod tests {
                 Poll::Pending
             }),
             forget: Arc::new(|| {}),
+            source: Arc::new(|| None),
         };
         let (sumi, cx) = open_signed_out(login, signed_out(), cx);
         cx.simulate_keystrokes("enter");
@@ -2435,7 +2600,8 @@ mod tests {
 
         // A todo that could not be sent belongs to the first repository.
         cx.simulate_input("a");
-        cx.simulate_keystrokes(&format!("enter {CHANGE_REPO_KEY}"));
+        cx.simulate_keystrokes("enter");
+        cx.dispatch_action(ChangeRepo);
         cx.run_until_parked();
         cx.simulate_keystrokes("escape");
         sumi.read_with(cx, |sumi, _| {
@@ -2443,7 +2609,7 @@ mod tests {
             assert_eq!(sumi.drafts.len(), 1);
         });
 
-        cx.simulate_keystrokes(CHANGE_REPO_KEY);
+        cx.dispatch_action(ChangeRepo);
         cx.simulate_input("o/other");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
@@ -2455,6 +2621,127 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn settings_change_at_once_and_return_to_the_list(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
+        cx.run_until_parked();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let log = saved.clone();
+        sumi.update(cx, |sumi, _| {
+            sumi.backend.save_preferences = Arc::new(move |preferences| {
+                log.lock().unwrap().push(preferences.clone());
+                Ok(())
+            });
+        });
+        let dark = |cx: &mut VisualTestContext| cx.update(|_, cx| cx.theme().is_dark());
+
+        cx.simulate_keystrokes(SETTINGS_KEY);
+        cx.simulate_keystrokes("right right right");
+        assert!(dark(cx));
+        cx.simulate_keystrokes("left");
+        assert!(!dark(cx));
+        cx.simulate_keystrokes("down right");
+        assert_eq!(cx.update(|_, cx| cx.theme().font_size), px(18.));
+        cx.simulate_keystrokes("down right");
+        // A reload that ends meanwhile does not close the settings.
+        sumi.update(cx, |sumi, cx| sumi.reload(cx));
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, Some(Guide::Settings));
+            assert_eq!(sumi.preferences, *saved.lock().unwrap().last().unwrap());
+            assert_eq!(sumi.preferences.language.as_deref(), Some("en"));
+            assert_eq!(saved.lock().unwrap().len(), 5);
+        });
+
+        cx.simulate_keystrokes("down down enter");
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, Some(Guide::Choose)));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("a");
+        sumi.read_with(cx, |sumi, cx| {
+            assert_eq!(sumi.guide, None);
+            assert_eq!(sumi.input.read(cx).value(), "a");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn logging_out_lasts_until_the_user_logs_in(cx: &mut TestAppContext) {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = fetches.clone();
+        let fetch: Fetch = Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(issues())
+        });
+        let (sumi, cx) = open_with(fetch, cx);
+        cx.run_until_parked();
+        let forgotten = Arc::new(AtomicUsize::new(0));
+        let (login, data) = (forgotten.clone(), Rc::new(Cell::new(0)));
+        let cleared = data.clone();
+        sumi.update(cx, |sumi, _| {
+            sumi.backend.login.forget = Arc::new(move || {
+                login.fetch_add(1, Ordering::SeqCst);
+            });
+            sumi.backend.forget_data = Rc::new(move |_, _| cleared.set(cleared.get() + 1));
+        });
+
+        cx.simulate_keystrokes(SETTINGS_KEY);
+        cx.simulate_keystrokes("down down down down down enter");
+        cx.run_until_parked();
+        assert_eq!((forgotten.load(Ordering::SeqCst), data.get()), (1, 1));
+        // Another login on this computer is not used just because the window is back in front.
+        sumi.update(cx, |sumi, cx| sumi.check_again(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, Some(Guide::Start));
+            assert!(sumi.issues.is_none() && sumi.preferences.logged_out);
+        });
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Without the browser login, this checks for one from the GitHub CLI.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, None);
+            assert!(!sumi.preferences.logged_out);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn another_account_replaces_the_current_one_only_when_done(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
+        cx.run_until_parked();
+        let cleared = Rc::new(Cell::new(0));
+        let count = cleared.clone();
+        sumi.update(cx, |sumi, _| {
+            sumi.backend.login.available = true;
+            sumi.backend.login.begin = Arc::new(|| {
+                let json = r#"{"device_code": "d", "user_code": "AB-CD", "interval": 5}"#;
+                Ok(serde_json::from_str(json).unwrap())
+            });
+            sumi.backend.login.poll = Arc::new(|_| Poll::Done);
+            sumi.backend.forget_data = Rc::new(move |_, _| count.set(count.get() + 1));
+        });
+        let switch = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(SETTINGS_KEY);
+            cx.simulate_keystrokes("down down down down down enter");
+            cx.run_until_parked();
+        };
+
+        switch(cx);
+        cx.simulate_keystrokes("escape");
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
+        assert_eq!(cleared.get(), 0);
+
+        switch(cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, None);
+            assert_eq!(numbers(sumi, View::Inbox), [3]);
+        });
+        assert_eq!(cleared.get(), 1);
+    }
+
+    #[gpui_kit::test]
     fn repository_stays_while_something_is_being_sent(cx: &mut TestAppContext) {
         let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
         cx.run_until_parked();
@@ -2463,7 +2750,7 @@ mod tests {
             draft.sending = true;
             sumi.drafts = vec![draft];
         });
-        cx.simulate_keystrokes(CHANGE_REPO_KEY);
+        cx.dispatch_action(ChangeRepo);
         cx.simulate_input("o/other");
         cx.simulate_keystrokes("enter");
         sumi.update(cx, |sumi, _| {
@@ -2475,7 +2762,401 @@ mod tests {
         cx.run_until_parked();
 
         // SUMI_REPO wins over choosing.
-        cx.simulate_keystrokes(CHANGE_REPO_KEY);
+        cx.dispatch_action(ChangeRepo);
         sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
+    }
+
+    /// A page that only notes what it was asked to load.
+    struct FakePage {
+        number: u64,
+        log: Rc<RefCell<Vec<(u64, String, Load)>>>,
+        url: RefCell<String>,
+        focus: FocusHandle,
+    }
+
+    impl Page for FakePage {
+        fn load(&self, url: &str, how: Load) {
+            self.url.replace(url.into());
+            let url = url.trim_start_matches("https://github.com/").into();
+            self.log.borrow_mut().push((self.number, url, how));
+        }
+
+        fn url(&self) -> Option<String> {
+            Some(self.url.borrow().clone())
+        }
+
+        fn apply(&self, _: &Preferences) {}
+
+        #[cfg(windows)]
+        fn clear(&self) {}
+
+        fn element(&self) -> gpui_kit::AnyElement {
+            div().track_focus(&self.focus).into_any_element()
+        }
+
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    type PageLog = Rc<RefCell<Vec<(u64, String, Load)>>>;
+    type Reports = Rc<RefCell<Vec<Report>>>;
+
+    /// Pages are numbered in the order they were opened.
+    fn fake_pages(sumi: &Entity<Sumi>, cx: &mut VisualTestContext) -> (PageLog, Reports) {
+        let log = PageLog::default();
+        let reports = Reports::default();
+        let (pages, all) = (log.clone(), reports.clone());
+        sumi.update(cx, |sumi, _| {
+            sumi.backend.open_page = Rc::new(move |report, purpose, cx| {
+                if purpose == Purpose::Prefetch {
+                    return Err("失敗".into());
+                }
+                all.borrow_mut().push(report);
+                let number = all.borrow().len() as u64;
+                let focus = cx.update(|_, cx| cx.focus_handle()).unwrap();
+                Ok(Rc::new(FakePage {
+                    number,
+                    log: pages.clone(),
+                    url: RefCell::default(),
+                    focus,
+                }))
+            });
+        });
+        (log, reports)
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+
+    fn ready(number: u64, title: &str, signed_in: bool) -> web::Event {
+        let url = github::issue_url("o/r", number);
+        let ready = serde_json::json!({"url": url, "title": title, "signed_in": signed_in});
+        web::Event::Message(serde_json::json!({"ready": ready}).to_string())
+    }
+
+    fn dated_issues(dates: [&str; 2]) -> Vec<Issue> {
+        serde_json::from_value(serde_json::json!([
+            {"number": 8, "title": "a", "state": "open", "labels": [], "updated_at": dates[0]},
+            {"number": 7, "title": "b", "state": "open", "labels": [], "updated_at": dates[1]},
+        ]))
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn the_page_follows_the_selection_and_stays_open(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(dated_issues(["1", "1"]))), cx);
+        let (log, reports) = fake_pages(&sumi, cx);
+        cx.run_until_parked();
+        assert!(log.borrow().is_empty());
+
+        // Passing over a row quickly does not load its page.
+        cx.simulate_keystrokes("escape 2 j");
+        settle(cx);
+        let loaded = |page, number, how| (page, format!("o/r/issues/{number}"), how);
+        assert_eq!(*log.borrow(), [loaded(1, 7, Load::Fresh)]);
+        reports.borrow()[0](web::Event::Finished);
+
+        cx.simulate_keystrokes("k");
+        settle(cx);
+        reports.borrow()[1](web::Event::Finished);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(log.borrow().len(), 2, "{:?}", log.borrow());
+
+        cx.simulate_keystrokes("r");
+        assert_eq!(log.borrow()[2], loaded(1, 7, Load::Fresh));
+
+        // The keyboard goes into the page and comes back.
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| assert!(sumi.read(cx).pages.is_focused(window, cx)));
+        cx.simulate_keystrokes("escape k");
+        sumi.read_with(cx, |sumi, _| assert_eq!(selected_number(sumi), Some(8)));
+    }
+
+    #[gpui_kit::test]
+    fn coming_back_reloads_an_old_list_only(cx: &mut TestAppContext) {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = fetches.clone();
+        let fetch: Fetch = Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(issues())
+        });
+        let (sumi, cx) = open_with(fetch, cx);
+        cx.run_until_parked();
+        let before = fetches.load(Ordering::SeqCst);
+        let come_back = |cx: &mut VisualTestContext| {
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            fetches.load(Ordering::SeqCst) - before
+        };
+        assert_eq!(come_back(cx), 0);
+
+        let age = |sumi: &mut Sumi| {
+            sumi.loaded_at = SystemTime::now().checked_sub(RELOAD_AFTER);
+        };
+        sumi.update(cx, |sumi, _| age(sumi));
+        assert_eq!(come_back(cx), 1);
+        assert_eq!(come_back(cx), 1);
+
+        // A login that cannot be read is not tried again uninvited.
+        sumi.update(cx, |sumi, _| {
+            age(sumi);
+            sumi.blocked = Some(Guide::Locked);
+        });
+        assert_eq!(come_back(cx), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_half_written_comment_is_not_lost(cx: &mut TestAppContext) {
+        let date = Arc::new(Mutex::new("1"));
+        let current = date.clone();
+        let fetch: Fetch = Arc::new(move |_| Ok(dated_issues([*current.lock().unwrap(), "1"])));
+        let (sumi, cx) = open_with(fetch, cx);
+        let (log, reports) = fake_pages(&sumi, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape 2");
+        settle(cx);
+        let report = |event| reports.borrow()[0](event);
+        let writing =
+            |on: bool| web::Event::Message(serde_json::json!({ "writing": on }).to_string());
+        report(web::Event::Finished);
+        report(writing(true));
+        cx.run_until_parked();
+
+        *date.lock().unwrap() = "2";
+        sumi.update(cx, |sumi, cx| sumi.reload(cx));
+        settle(cx);
+        cx.simulate_keystrokes("j k");
+        settle(cx);
+        let loads = || log.borrow().iter().filter(|load| load.0 == 1).count();
+        assert_eq!(loads(), 1);
+
+        // Once it is sent, the page catches up.
+        report(writing(false));
+        cx.run_until_parked();
+        assert_eq!(loads(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn entering_a_page_waits_until_it_is_open(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(dated_issues(["1", "1"]))), cx);
+        fake_pages(&sumi, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape 2 j enter");
+        settle(cx);
+        cx.update(|window, cx| assert!(sumi.read(cx).pages.is_focused(window, cx)));
+    }
+
+    #[gpui_kit::test]
+    fn a_page_is_loaded_again_once_the_todo_has_changed(cx: &mut TestAppContext) {
+        let dates = Arc::new(Mutex::new(["1", "1"]));
+        let current = dates.clone();
+        let fetch: Fetch = Arc::new(move |_| Ok(dated_issues(*current.lock().unwrap())));
+        let (sumi, cx) = open_with(fetch, cx);
+        let (log, reports) = fake_pages(&sumi, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape 2");
+        settle(cx);
+        let reload = |cx: &mut VisualTestContext| {
+            sumi.update(cx, |sumi, cx| sumi.reload(cx));
+            settle(cx);
+        };
+        let finish = |cx: &mut VisualTestContext| {
+            reports.borrow()[0](ready(8, "a · Issue #8 · o/r", true));
+            reports.borrow()[0](web::Event::Finished);
+            cx.run_until_parked();
+        };
+        finish(cx);
+        sumi.read_with(cx, |sumi, _| assert!(sumi.pages.is_saved(8, "1")));
+
+        reload(cx);
+        assert_eq!(log.borrow().len(), 1);
+        *dates.lock().unwrap() = ["2", "1"];
+        reload(cx);
+        assert_eq!(log.borrow().len(), 2);
+        assert_eq!(log.borrow()[1].2, Load::Fresh);
+        finish(cx);
+
+        // Something may be half written in a page that has the keyboard.
+        cx.simulate_keystrokes("enter");
+        *dates.lock().unwrap() = ["3", "1"];
+        reload(cx);
+        assert_eq!(log.borrow().len(), 2);
+
+        // Changing it from the list makes the page outdated right away.
+        cx.simulate_keystrokes("escape m");
+        settle(cx);
+        sumi.read_with(cx, |sumi, _| assert!(!sumi.pages.is_saved(8, "2")));
+    }
+
+    #[gpui_kit::test]
+    fn a_page_saved_earlier_is_used_after_a_restart(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pages.json"), r#"{"8": "1", "7": "0"}"#).unwrap();
+        let create: Create = Arc::new(|_, _| Err(not_sent()));
+        let (sumi, cx) = open_full(
+            Arc::new(|_| Ok(dated_issues(["1", "1"]))),
+            Arc::new(|_, _, _| Ok(())),
+            create,
+            Some(dir.clone()),
+            cx,
+        );
+        let (log, _) = fake_pages(&sumi, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape 2");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+
+        let how: Vec<_> = log.borrow().iter().map(|(_, _, how)| *how).collect();
+        assert_eq!(how, [Load::Saved, Load::Fresh]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_page_leads_to_the_login_and_is_not_saved(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(dated_issues(["1", "1"]))), cx);
+        let (log, reports) = fake_pages(&sumi, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape 2");
+        settle(cx);
+
+        reports.borrow()[0](ready(8, "Page not found · GitHub", false));
+        cx.run_until_parked();
+        let login = "login?return_to=https://github.com/o/r/issues/8";
+        assert_eq!(log.borrow()[1].1, login);
+        sumi.read_with(cx, |sumi, _| assert!(!sumi.pages.is_saved(8, "1")));
+
+        reports.borrow()[0](ready(8, "a · Issue #8 · o/r", true));
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| assert!(sumi.pages.is_saved(8, "1")));
+    }
+
+    struct Prefetching {
+        sumi: Entity<Sumi>,
+        log: PageLog,
+        reports: Reports,
+    }
+
+    impl Prefetching {
+        /// Everything opened to be shown fails, so that only prefetching is left.
+        fn start(issues: Vec<Issue>, cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+            let (sumi, cx) = open_with(Arc::new(move |_| Ok(issues.clone())), cx);
+            let (log, reports) = (PageLog::default(), Reports::default());
+            let (pages, all) = (log.clone(), reports.clone());
+            sumi.update(cx, |sumi, _| {
+                sumi.backend.open_page = Rc::new(move |report, purpose, cx| {
+                    if purpose == Purpose::Show {
+                        return Err("失敗".into());
+                    }
+                    all.borrow_mut().push(report);
+                    let number = all.borrow().len() as u64;
+                    let focus = cx.update(|_, cx| cx.focus_handle()).unwrap();
+                    Ok(Rc::new(FakePage {
+                        number,
+                        log: pages.clone(),
+                        url: RefCell::default(),
+                        focus,
+                    }))
+                });
+            });
+            // The first load was over before the pages could be replaced.
+            sumi.update(cx, |sumi, cx| sumi.reload(cx));
+            cx.run_until_parked();
+            (Self { sumi, log, reports }, cx)
+        }
+
+        fn finish(&self, worker: usize, number: u64, cx: &mut VisualTestContext) {
+            let title = format!("a · Issue #{number} · o/r");
+            self.reports.borrow()[worker](web::Event::Finished);
+            self.reports.borrow()[worker](ready(number, &title, true));
+            cx.run_until_parked();
+        }
+
+        fn progress(&self, cx: &mut VisualTestContext) -> Option<(usize, usize)> {
+            self.sumi
+                .read_with(cx, |sumi, _| sumi.pages.prefetch.progress())
+        }
+    }
+
+    fn many_issues(count: u64) -> Vec<Issue> {
+        let issue = |number| {
+            serde_json::json!({
+                "number": number, "title": "a", "state": "open", "labels": [], "updated_at": "1"
+            })
+        };
+        let issues: Vec<_> = (1..=count).map(issue).collect();
+        serde_json::from_value(issues.into()).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn pages_are_prefetched_four_at_a_time(cx: &mut TestAppContext) {
+        let (test, cx) = Prefetching::start(many_issues(6), cx);
+        assert_eq!(test.log.borrow().len(), 4);
+        assert_eq!(test.progress(cx), Some((0, 6)));
+
+        test.finish(1, 2, cx);
+        assert_eq!(test.log.borrow()[4].1, "o/r/issues/5");
+        assert_eq!(test.progress(cx), Some((1, 6)));
+        test.sumi
+            .read_with(cx, |sumi, _| assert!(sumi.pages.is_saved(2, "1")));
+
+        // A page that never finishes does not hold up the rest.
+        for (worker, number) in [(0, 1), (1, 5), (2, 3)] {
+            test.finish(worker, number, cx);
+        }
+        assert_eq!(test.progress(cx), Some((4, 6)));
+        test.finish(0, 6, cx);
+        cx.executor().advance_clock(Duration::from_secs(21));
+        cx.run_until_parked();
+        assert_eq!(test.progress(cx), None);
+
+        // The next reload fetches only what is missing.
+        let before = test.log.borrow().len();
+        test.sumi.update(cx, |sumi, cx| sumi.reload(cx));
+        cx.run_until_parked();
+        assert_eq!(test.log.borrow().len(), before + 1);
+        assert_eq!(test.log.borrow()[before].1, "o/r/issues/4");
+    }
+
+    #[gpui_kit::test]
+    fn prefetching_can_be_turned_off(cx: &mut TestAppContext) {
+        let (test, cx) = Prefetching::start(many_issues(6), cx);
+        cx.simulate_keystrokes(SETTINGS_KEY);
+        cx.simulate_keystrokes("down down down right");
+        assert_eq!(test.progress(cx), None);
+        test.sumi.update(cx, |sumi, cx| sumi.reload(cx));
+        cx.run_until_parked();
+        assert_eq!(test.progress(cx), None);
+
+        cx.simulate_keystrokes("left escape");
+        cx.run_until_parked();
+        assert_eq!(test.progress(cx), Some((0, 6)));
+    }
+
+    #[gpui_kit::test]
+    fn prefetching_stops_without_a_login_or_a_network(cx: &mut TestAppContext) {
+        let (test, cx) = Prefetching::start(many_issues(6), cx);
+        test.reports.borrow()[0](ready(1, "Page not found · GitHub", false));
+        cx.run_until_parked();
+        assert_eq!(test.progress(cx), None);
+        assert_eq!(test.log.borrow().len(), 4);
+
+        // It goes on once the visible page is logged in.
+        cx.update(|window, cx| {
+            test.sumi
+                .update(cx, |sumi, cx| sumi.resume_prefetch(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(test.log.borrow().len(), 8);
+
+        test.reports.borrow()[4](web::Event::Failed);
+        cx.run_until_parked();
+        assert_eq!(test.progress(cx), None);
     }
 }

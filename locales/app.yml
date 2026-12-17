@@ -6,8 +6,8 @@ choose.add:
   en: "Let Sumi use more repositories"
   ja: "Sumiが使えるリポジトリを増やす"
 choose.body:
-  en: "The issues in this repository become your todos. Press %{keys} to change it later."
-  ja: "選んだリポジトリのissueが、todoになります。あとから %{keys} で変えられます。"
+  en: "The issues in this repository become your todos. To change it later, press %{keys} for the settings."
+  ja: "選んだリポジトリのissueが、todoになります。あとから、%{keys} で開く設定で変えられます。"
 choose.create:
   en: "Create one"
   ja: "新しく作る"
@@ -107,6 +107,9 @@ error.repo_pinned:
 error.repo_unsaved:
   en: "Could not save the repository you chose. Choose it again the next time you open Sumi"
   ja: "選んだリポジトリを保存できませんでした。次の起動で選び直してください"
+error.settings_unsaved:
+  en: "Could not save the settings. They last until you close Sumi"
+  ja: "設定を保存できませんでした。閉じるまでは、この設定で動きます"
 error.showing_cache:
   en: ". Showing the previous list"
   ja: "。前回の一覧を表示しています"
@@ -119,6 +122,9 @@ error.status:
 error.still_sending:
   en: "Something is still being sent. Choose again in a moment"
   ja: "送信が終わってから、もう一度選んでください"
+error.still_sending_account:
+  en: "Something is still being sent. Try again in a moment"
+  ja: "送信が終わってから、もう一度お試しください"
 error.title_changed:
   en: "The title was changed elsewhere to “%{latest}”, so it was not changed to “%{to}”"
   ja: "ほかで「%{latest}」に変更されていたため、「%{to}」にしませんでした"
@@ -179,6 +185,9 @@ guide.gh.install:
 guide.gh.next:
   en: "Sumi continues when you come back to this window."
   ja: "済んだらこの画面に戻ると、自動で先へ進みます。"
+guide.gh.next_logged_out:
+  en: "Then press Check again"
+  ja: "済んだら「もう一度確認」を押してください"
 guide.gh.only:
   en: "Run this command in the terminal."
   ja: "ターミナルで次のコマンドを実行してください。"
@@ -254,6 +263,9 @@ hint.cancel:
 hint.choose:
   en: "choose"
   ja: "これにする"
+hint.close:
+  en: "close"
+  ja: "閉じる"
 hint.done:
   en: "done"
   ja: "完了"
@@ -266,6 +278,9 @@ hint.move:
 hint.open:
   en: "open"
   ja: "開く"
+hint.refresh_page:
+  en: "refresh page"
+  ja: "詳細を更新"
 hint.reopen:
   en: "reopen"
   ja: "再開"
@@ -278,6 +293,9 @@ hint.rewrite:
 hint.save:
   en: "save"
   ja: "保存"
+hint.run:
+  en: "run"
+  ja: "実行"
 hint.select:
   en: "select"
   ja: "選ぶ"
@@ -293,6 +311,9 @@ hint.to_list:
 hint.to_open:
   en: "to Open"
   ja: "Openへ"
+hint.to_page:
+  en: "to page"
+  ja: "詳細へ"
 hint.write:
   en: "write"
   ja: "書く"
@@ -320,12 +341,126 @@ list.unsent:
 menu.change_repo:
   en: "Change Repository…"
   ja: "リポジトリを変える…"
+menu.copy:
+  en: "Copy"
+  ja: "コピー"
+menu.cut:
+  en: "Cut"
+  ja: "カット"
+menu.edit:
+  en: "Edit"
+  ja: "編集"
+menu.paste:
+  en: "Paste"
+  ja: "ペースト"
 menu.quit:
   en: "Quit Sumi"
   ja: "Sumiを終了"
+page.failed:
+  en: "Could not load this page. Press the button on the right to try again"
+  ja: "ページを読み込めませんでした。右のボタンでやり直せます"
+page.login:
+  en: "Log in to GitHub here too. This is needed only once"
+  ja: "ここでもGitHubにログインしてください。最初の一度だけです"
+page.none:
+  en: "Select a todo to see its details here"
+  ja: "todoを選ぶと、ここに詳細が出ます"
+page.open:
+  en: "Open in the browser"
+  ja: "ブラウザで開く"
+page.prefetch:
+  en: "Getting pages ready %{done}/%{total}"
+  ja: "詳細を先読み中 %{done}/%{total}"
+page.refresh:
+  en: "Refresh this page"
+  ja: "詳細を更新"
+page.unavailable:
+  en: "Details cannot be shown here. Press o to open them in the browser"
+  ja: "ここには詳細を表示できません。o を押すとブラウザで開きます"
+menu.select_all:
+  en: "Select All"
+  ja: "すべてを選択"
+menu.settings:
+  en: "Settings…"
+  ja: "設定…"
 repo.list:
   en: "The list of repositories"
   ja: "リポジトリの一覧"
+settings.account:
+  en: "Account"
+  ja: "アカウント"
+settings.appearance:
+  en: "Theme"
+  ja: "テーマ"
+settings.by_browser:
+  en: "Logged in with the browser"
+  ja: "ブラウザでログインしています"
+settings.by_gh:
+  en: "Using the login of the GitHub CLI"
+  ja: "GitHub CLI のログインを使っています"
+settings.by_token:
+  en: "Set by GITHUB_TOKEN"
+  ja: "GITHUB_TOKEN で指定されています"
+settings.change:
+  en: "Change"
+  ja: "変える"
+settings.dark:
+  en: "Dark"
+  ja: "ダーク"
+settings.language:
+  en: "Language"
+  ja: "言語"
+settings.language_pinned:
+  en: "Set by SUMI_LANG"
+  ja: "SUMI_LANG で指定されています"
+settings.large:
+  en: "Large"
+  ja: "大"
+settings.light:
+  en: "Light"
+  ja: "ライト"
+settings.log_in:
+  en: "Log in"
+  ja: "ログイン"
+settings.log_out:
+  en: "Log out"
+  ja: "ログアウト"
+settings.logged_out:
+  en: "Logged out"
+  ja: "ログアウトしています"
+settings.off:
+  en: "Off"
+  ja: "オフ"
+settings.on:
+  en: "On"
+  ja: "オン"
+settings.prefetch:
+  en: "Read pages ahead"
+  ja: "詳細の先読み"
+settings.prefetch_note:
+  en: "Opens pages faster. GitHub may mark their notifications as read"
+  ja: "ページが速く開きます。GitHubの通知が既読になることがあります"
+settings.repository:
+  en: "Repository"
+  ja: "リポジトリ"
+settings.small:
+  en: "Small"
+  ja: "小"
+settings.standard:
+  en: "Standard"
+  ja: "標準"
+settings.switch:
+  en: "Another account"
+  ja: "別のアカウント"
+settings.system:
+  en: "System"
+  ja: "システム"
+settings.text_size:
+  en: "Text size"
+  ja: "文字の大きさ"
+settings.title:
+  en: "Settings"
+  ja: "設定"
 view.done:
   en: "Done"
   ja: "完了"

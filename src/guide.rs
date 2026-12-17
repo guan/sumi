@@ -19,6 +19,7 @@ use crate::{
     github::{self, LoadError},
     palette::Palette,
     render_hint,
+    settings::{SETTINGS_IN_GUIDE, Setting, dp},
 };
 
 pub const GUIDE_CONTEXT: &str = "Guide";
@@ -45,6 +46,8 @@ pub enum Guide {
     Checking,
     /// Choosing the repository that holds the todos.
     Choose,
+    /// Not about logging in, but it covers the list in the same way.
+    Settings,
     /// Logged in, but the repository cannot be seen.
     NoAccess(Source),
     /// The OS did not let us read the saved login.
@@ -58,6 +61,8 @@ pub struct Login {
     pub begin: Arc<dyn Fn() -> Result<DeviceCode, String> + Send + Sync>,
     pub poll: Arc<dyn Fn(&DeviceCode) -> Poll + Send + Sync>,
     pub forget: Arc<dyn Fn() + Send + Sync>,
+    /// The login in use, as far as known without asking anyone.
+    pub source: Arc<dyn Fn() -> Option<Source> + Send + Sync>,
 }
 
 impl Login {
@@ -67,6 +72,7 @@ impl Login {
             begin: Arc::new(auth::begin_login),
             poll: Arc::new(auth::poll_login),
             forget: Arc::new(auth::forget_login),
+            source: Arc::new(auth::source),
         }
     }
 }
@@ -99,13 +105,13 @@ impl Sumi {
                             this.blocked = None;
                         }
                         if !this.logging_in() {
-                            this.guide = Some(Guide::Choose);
+                            this.show_choices();
                         }
                     }
                     Err(LoadError::Failed(error)) => {
                         // A name can still be typed in.
                         if !this.logging_in() {
-                            this.guide = Some(Guide::Choose);
+                            this.show_choices();
                             this.error = Some(error.into());
                         }
                     }
@@ -116,6 +122,14 @@ impl Sumi {
             .ok();
         })
         .detach();
+    }
+
+    fn show_choices(&mut self) {
+        if self.guide == Some(Guide::Settings) {
+            self.before_settings = Some(Guide::Choose);
+        } else {
+            self.guide = Some(Guide::Choose);
+        }
     }
 
     pub fn logging_in(&self) -> bool {
@@ -173,6 +187,11 @@ impl Sumi {
         cx.notify();
     }
 
+    pub fn is_sending(&self) -> bool {
+        let changing = |change: &crate::Change| change.sending || change.sealing;
+        self.drafts.iter().any(|draft| draft.sending) || self.changes.values().any(changing)
+    }
+
     pub fn choose(&mut self, cx: &mut Context<Self>) {
         if self.guide != Some(Guide::Choose) {
             return;
@@ -182,8 +201,7 @@ impl Sumi {
         };
         cx.notify();
         // Results that arrive later would be mixed into the other repository.
-        let changing = |change: &crate::Change| change.sending || change.sealing;
-        if self.drafts.iter().any(|draft| draft.sending) || self.changes.values().any(changing) {
+        if self.is_sending() {
             self.error = Some(tr!("error.still_sending").into());
             return;
         }
@@ -218,6 +236,7 @@ impl Sumi {
     /// The user may have logged in or given access in another app.
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
         match self.guide {
+            Some(Guide::Start) if self.preferences.logged_out => {}
             Some(Guide::Start | Guide::NoAccess(_)) => self.reload(cx),
             // A repository may have been created or added on GitHub.
             Some(Guide::Choose) => self.load_repos(cx),
@@ -228,21 +247,30 @@ impl Sumi {
         }
     }
 
-    pub fn guide_proceed(&mut self, _: &Proceed, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn guide_proceed(&mut self, _: &Proceed, window: &mut Window, cx: &mut Context<Self>) {
         match &self.guide {
-            Some(Guide::Start) if self.backend.login.available => self.start_login(cx),
+            Some(Guide::Settings) => self.proceed_in_settings(window, cx),
+            Some(Guide::Start) if self.backend.login.available => self.start_login(window, cx),
             Some(Guide::Waiting(_)) => cx.open_url(&auth::device_url()),
             Some(Guide::NoAccess(Source::Browser)) => cx.open_url(&auth::install_url()),
             Some(Guide::Locked) => self.reload(cx),
-            _ => self.check_again(cx),
+            _ => self.check_now(window, cx),
         }
+    }
+
+    /// Asked for by the user, so any login will do, even after logging out.
+    fn check_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_preferences(window, cx, |preferences| preferences.logged_out = false);
+        self.check_again(cx);
     }
 
     pub fn guide_back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) {
         match self.guide {
+            Some(Guide::Settings) => self.close_settings(),
             Some(Guide::Starting | Guide::Waiting(_)) => {
                 self.login_task = None;
-                self.guide = Some(Guide::Start);
+                self.guide = self.before_login();
+                self.switching = false;
             }
             Some(Guide::Start | Guide::NoAccess(_) | Guide::Locked | Guide::Choose)
                 if self.issues.is_some() =>
@@ -259,24 +287,34 @@ impl Sumi {
         cx.notify();
     }
 
-    fn log_in_again(&mut self, cx: &mut Context<Self>) {
+    /// Giving up on another account returns to the list of the current one.
+    fn before_login(&self) -> Option<Guide> {
+        let usable = self.switching && self.blocked.is_none() && self.issues.is_some();
+        (!usable).then_some(Guide::Start)
+    }
+
+    pub fn forget_login(&self, cx: &mut Context<Self>) {
         let forget = self.backend.login.forget.clone();
         cx.background_executor()
             .spawn(async move { forget() })
             .detach();
+    }
+
+    fn log_in_again(&mut self, cx: &mut Context<Self>) {
+        self.forget_login(cx);
         self.guide = Some(Guide::Start);
         self.error = None;
         cx.notify();
     }
 
-    fn start_login(&mut self, cx: &mut Context<Self>) {
+    pub fn start_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.guide = Some(Guide::Starting);
         self.error = None;
         cx.notify();
 
         let login = self.backend.login.clone();
         // Replacing or clearing the task stops polling.
-        self.login_task = Some(cx.spawn(async move |this, cx| {
+        self.login_task = Some(cx.spawn_in(window, async move |this, cx| {
             let begin = login.begin.clone();
             let code = cx.background_executor().spawn(async move { begin() }).await;
             let code = match code {
@@ -310,7 +348,13 @@ impl Sumi {
                     Poll::Pending => {}
                     Poll::SlowDown(seconds) => interval = seconds,
                     Poll::Done => {
-                        this.update(cx, |this, cx| {
+                        this.update_in(cx, |this, window, cx| {
+                            if std::mem::take(&mut this.switching) {
+                                this.forget_data(cx);
+                            }
+                            this.change_preferences(window, cx, |preferences| {
+                                preferences.logged_out = false;
+                            });
                             this.guide = Some(Guide::Checking);
                             this.reload(cx);
                         })
@@ -328,7 +372,8 @@ impl Sumi {
     }
 
     fn login_failed(&mut self, error: String, cx: &mut Context<Self>) {
-        self.guide = Some(Guide::Start);
+        self.guide = self.before_login();
+        self.switching = false;
         self.error = Some(error.into());
         cx.notify();
     }
@@ -343,13 +388,19 @@ impl Sumi {
         let browser = self.backend.login.available;
         let title = |text: String| {
             div()
-                .text_size(px(20.))
-                .line_height(px(28.))
+                .text_size(dp(20.))
+                .line_height(dp(28.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(text)
         };
         let muted = |text: String| div().text_color(colors.muted).child(text);
-        let page = div().v_flex().items_start().gap_3().w_full();
+        // Wide windows are for the page next to the list. This stays narrow enough to read.
+        let page = div()
+            .v_flex()
+            .items_start()
+            .gap_3()
+            .w_full()
+            .max_w(dp(560.));
 
         let page = match guide {
             Guide::Start => page
@@ -365,7 +416,9 @@ impl Sumi {
                             .large()
                             .mt_2()
                             .label(tr!("guide.browser_login"))
-                            .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.start_login(window, cx)),
+                            ),
                     )
                 })
                 .child(self.render_gh(browser, colors, cx)),
@@ -383,8 +436,8 @@ impl Sumi {
                         .rounded(px(8.))
                         .bg(colors.selection)
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(26.))
-                        .line_height(px(34.))
+                        .text_size(dp(26.))
+                        .line_height(dp(34.))
                         .child(code.clone()),
                 )
                 .child(
@@ -414,6 +467,7 @@ impl Sumi {
             Guide::Choose => page
                 .child(title(tr!("choose.title")))
                 .child(self.render_choices(colors, cx)),
+            Guide::Settings => page.child(self.render_settings(colors, cx)),
             Guide::NoAccess(Source::Browser) => page
                 .child(title(tr!("guide.access.title")))
                 .child(muted(match repo {
@@ -433,7 +487,7 @@ impl Sumi {
                     div()
                         .flex()
                         .gap_1()
-                        .ml(px(-8.))
+                        .ml(dp(-8.))
                         .children(self.other_repo_button(cx))
                         .child(
                             Button::new("check-again")
@@ -441,7 +495,9 @@ impl Sumi {
                                 .small()
                                 .label(tr!("guide.check_again"))
                                 .loading(self.loading)
-                                .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.check_now(window, cx)),
+                                ),
                         )
                         .child(
                             Button::new("log-in-again")
@@ -469,7 +525,7 @@ impl Sumi {
                 )
                 .child(muted(tr!("guide.locked.other")))
                 .child(
-                    div().ml(px(-8.)).child(
+                    div().ml(dp(-8.)).child(
                         Button::new("log-in-again")
                             .ghost()
                             .small()
@@ -490,7 +546,7 @@ impl Sumi {
                         .mt_2()
                         .label(tr!("guide.check_again"))
                         .loading(self.loading)
-                        .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.check_now(window, cx))),
                 )
                 .children(self.other_repo_button(cx))
                 .when(browser, |page| {
@@ -499,30 +555,42 @@ impl Sumi {
                             .ghost()
                             .small()
                             .label(tr!("guide.login_again"))
-                            .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.start_login(window, cx)),
+                            ),
                     )
                 }),
         };
 
         div()
-            .key_context(GUIDE_CONTEXT)
+            .key_context(if *guide == Guide::Settings {
+                SETTINGS_IN_GUIDE
+            } else {
+                GUIDE_CONTEXT
+            })
             .track_focus(&self.guide_focus)
             .on_action(cx.listener(Self::guide_proceed))
             .on_action(cx.listener(Self::guide_back))
             .on_action(cx.listener(Self::change_repo))
+            .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::next_setting))
+            .on_action(cx.listener(Self::previous_setting))
+            .on_action(cx.listener(Self::next_value))
+            .on_action(cx.listener(Self::previous_value))
             .v_flex()
             .size_full()
             .bg(colors.background)
             .text_color(colors.text)
-            .text_size(px(14.))
-            .line_height(px(22.))
+            .text_size(dp(14.))
+            .line_height(dp(22.))
             .child(
                 div()
                     .v_flex()
                     .flex_1()
                     .min_h_0()
                     .justify_center()
-                    .px(px(40.))
+                    .items_center()
+                    .px(dp(40.))
                     .gap_4()
                     .child(page)
                     .children(
@@ -532,7 +600,9 @@ impl Sumi {
                             .cloned()
                             .map(|error| {
                                 div()
-                                    .text_size(px(13.))
+                                    .w_full()
+                                    .max_w(dp(560.))
+                                    .text_size(dp(13.))
                                     .text_color(colors.vermilion)
                                     .child(error)
                             }),
@@ -542,12 +612,12 @@ impl Sumi {
                 div()
                     .flex()
                     .gap_4()
-                    .px(px(20.))
+                    .px(dp(20.))
                     .py_2()
                     .border_t_1()
                     .border_color(colors.line)
-                    .text_size(px(12.))
-                    .line_height(px(20.))
+                    .text_size(dp(12.))
+                    .line_height(dp(20.))
                     .text_color(colors.muted)
                     .children(
                         self.guide_hints(guide)
@@ -576,8 +646,8 @@ impl Sumi {
             .is_some_and(|(_, private)| *private == Some(false));
         let empty = candidates.is_empty().then(|| {
             div()
-                .px(px(10.))
-                .py(px(7.))
+                .px(dp(10.))
+                .py(dp(7.))
                 .text_color(colors.muted)
                 .child(if self.loading {
                     tr!("list.loading")
@@ -593,8 +663,8 @@ impl Sumi {
                     .id(("repo", index))
                     .flex()
                     .gap_3()
-                    .px(px(10.))
-                    .py(px(6.))
+                    .px(dp(10.))
+                    .py(dp(6.))
                     .rounded(px(6.))
                     .when(index == self.choice, |row| row.bg(colors.selection))
                     .child(
@@ -608,7 +678,7 @@ impl Sumi {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(12.))
+                            .text_size(dp(12.))
                             .text_color(colors.muted)
                             .child(match private {
                                 Some(true) => tr!("choose.private"),
@@ -645,7 +715,7 @@ impl Sumi {
                 div()
                     .id("repos")
                     .v_flex()
-                    .h(px(238.))
+                    .h(dp(238.))
                     .overflow_y_scroll()
                     .track_scroll(&self.repos_scroll)
                     .children(empty)
@@ -653,8 +723,8 @@ impl Sumi {
             )
             .child(
                 div()
-                    .min_h(px(22.))
-                    .text_size(px(13.))
+                    .min_h(dp(22.))
+                    .text_size(dp(13.))
                     .text_color(colors.vermilion)
                     .when(public, |note| note.child(tr!("choose.public_warning"))),
             )
@@ -662,7 +732,7 @@ impl Sumi {
                 div()
                     .flex()
                     .gap_1()
-                    .ml(px(-8.))
+                    .ml(dp(-8.))
                     .child(
                         Button::new("new-repo")
                             .ghost()
@@ -727,20 +797,30 @@ impl Sumi {
                             }),
                     ),
             )
-            .child(div().text_color(colors.muted).child(tr!("guide.gh.next")))
+            .child(
+                div()
+                    .text_color(colors.muted)
+                    .child(if self.preferences.logged_out {
+                        tr!("guide.gh.next_logged_out")
+                    } else {
+                        tr!("guide.gh.next")
+                    }),
+            )
             .child(
                 div()
                     .flex()
                     .gap_1()
                     // Line the labels up with the text above.
-                    .ml(px(-8.))
+                    .ml(dp(-8.))
                     .child(
                         Button::new("check-again")
                             .ghost()
                             .small()
                             .label(tr!("guide.check_again"))
                             .loading(self.loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.check_now(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("install-gh")
@@ -761,9 +841,15 @@ impl Sumi {
             Guide::NoAccess(_) => Some(tr!("guide.check_again")),
             Guide::Locked => Some(tr!("guide.try_again")),
             Guide::Choose => Some(tr!("hint.choose")),
+            Guide::Settings => match self.setting {
+                Setting::Repository => Some(tr!("settings.change")),
+                Setting::Account => (!self.account_actions().is_empty()).then(|| tr!("hint.run")),
+                _ => None,
+            },
             Guide::Starting | Guide::Checking => None,
         };
         let escape = match guide {
+            Guide::Settings => Some(tr!("hint.close")),
             Guide::Starting | Guide::Waiting(_) => Some(tr!("hint.cancel")),
             Guide::Start | Guide::NoAccess(_) | Guide::Locked | Guide::Choose
                 if self.issues.is_some() =>
@@ -774,9 +860,18 @@ impl Sumi {
             _ => None,
         };
         let hint = |keys, label: Option<_>| label.map(|label| (keys, label));
-        let arrows = (*guide == Guide::Choose).then_some(tr!("hint.select"));
+        let arrows = matches!(guide, Guide::Choose | Guide::Settings).then(|| tr!("hint.select"));
+        let sideways =
+            (*guide == Guide::Settings && self.setting != Setting::Repository).then(|| {
+                if self.setting == Setting::Account {
+                    tr!("hint.select")
+                } else {
+                    tr!("settings.change")
+                }
+            });
         hint("↑ ↓", arrows)
             .into_iter()
+            .chain(hint("← →", sideways))
             .chain(hint("enter", enter))
             .chain(hint("esc", escape))
             .collect()

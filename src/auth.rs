@@ -91,6 +91,25 @@ pub fn forget_login() {
     LOGIN.forget();
 }
 
+/// The login in use, without reading the keychain or waiting for GitHub. `None` if unknown.
+pub fn source() -> Option<Source> {
+    if std::env::var("GITHUB_TOKEN")
+        .ok()
+        .and_then(non_empty)
+        .is_some()
+    {
+        return Some(Source::Environment);
+    }
+    if !browser_login_available() {
+        return Some(Source::GitHubCli);
+    }
+    let current = LOGIN.login.try_lock().ok()?;
+    Some(match current.as_ref()? {
+        Some(_) => Source::Browser,
+        None => Source::GitHubCli,
+    })
+}
+
 /// Drops the browser login if GitHub refused this token.
 pub fn reject(token: &str) {
     LOGIN.reject(token);
