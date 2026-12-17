@@ -1,6 +1,6 @@
 name: check
 
-# Manual runs only: private repositories consume the Actions quota.
+# Manual runs only: the builds take a while. Attach the uploaded zips to a release.
 on: workflow_dispatch
 
 permissions:
@@ -9,7 +9,7 @@ permissions:
 jobs:
   macos:
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
@@ -17,9 +17,38 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked
-      - name: 起動して10秒間落ちないことを確認
+      - name: Stays up for 10 seconds
         run: |
           ./target/debug/sumi &
           pid=$!
           sleep 10
           kill "$pid"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: ./scripts/bundle-windows.ps1
+      - name: The release build stays up for 10 seconds
+        run: |
+          $app = Start-Process target/release/sumi.exe -PassThru
+          Start-Sleep 10
+          if ($app.HasExited) { throw "sumi exited with $($app.ExitCode)" }
+          $app | Stop-Process
+      - name: Take screenshots
+        run: |
+          cargo build --locked --features gpui-kit/driver
+          $commands = "wait 4000", "screenshot guide.png", "quit"
+          $env:GPUI_KIT_DRIVER = "stdin"
+          $commands | ./target/debug/sumi.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            target/*.zip
+            guide.png
+          if-no-files-found: error

@@ -1,3 +1,6 @@
+// Without this, Windows opens a console window next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // gpui-kit macros refer to `gpui::`, so provide an alias.
 extern crate gpui_kit as gpui;
 
@@ -11,8 +14,9 @@ mod storage;
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
+use auth::Source;
 use drafts::Draft;
-use github::{Edit, EditError, Issue, LoadError, SendError, State};
+use github::{Edit, EditError, Issue, LoadError, Repo, SendError, State};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _, Theme,
     button::{Button, ButtonVariants as _},
@@ -25,7 +29,9 @@ use gpui_kit::{
     Styled as _, Subscription, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
-use guide::{Back, GUIDE_CONTEXT, Guide, Login, Proceed};
+use guide::{
+    Back, CHOOSE_CONTEXT, ChangeRepo, GUIDE_CONTEXT, Guide, Login, NextRepo, PreviousRepo, Proceed,
+};
 use palette::Palette;
 use pending::Pending;
 use uuid::Uuid;
@@ -63,6 +69,8 @@ fn bind_keys(cx: &mut App) {
     // The input binds these keys itself, so match at its depth to take precedence.
     let input = format!("{ADD_CONTEXT} > Input");
     let input = Some(input.as_str());
+    let choosing = format!("{CHOOSE_CONTEXT} > Input");
+    let choosing = Some(choosing.as_str());
     cx.bind_keys([
         KeyBinding::new("j", SelectNext, list),
         KeyBinding::new("down", SelectNext, list),
@@ -77,6 +85,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("1", ShowInbox, list),
         KeyBinding::new("2", ShowOpen, list),
         KeyBinding::new("3", ShowDone, list),
+        KeyBinding::new("down", NextRepo, choosing),
+        KeyBinding::new("up", PreviousRepo, choosing),
+        KeyBinding::new("escape", Back, choosing),
+        KeyBinding::new(CHANGE_REPO_KEY, ChangeRepo, None),
         KeyBinding::new("enter", Proceed, Some(GUIDE_CONTEXT)),
         KeyBinding::new("escape", Back, Some(GUIDE_CONTEXT)),
         KeyBinding::new("escape", CancelEdit, Some("EditTitle > Input")),
@@ -102,16 +114,35 @@ const SEAL_TIME: Duration = Duration::from_millis(650);
 /// How long quitting may wait for changes that are still being sent.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-type Fetch = Arc<dyn Fn() -> Result<Vec<Issue>, LoadError> + Send + Sync>;
-type Apply = Arc<dyn Fn(u64, &Edit) -> Result<(), EditError> + Send + Sync>;
-type Create = Arc<dyn Fn(&Draft) -> Result<Issue, SendError> + Send + Sync>;
+const CHANGE_REPO_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-,"
+} else {
+    "ctrl-,"
+};
+const QUIT_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-q"
+} else {
+    "ctrl-q"
+};
+
+type Fetch = Arc<dyn Fn(&str) -> Result<Vec<Issue>, LoadError> + Send + Sync>;
+type DirFor = Arc<dyn Fn(&str) -> Option<PathBuf>>;
+type Remember = Arc<dyn Fn(&str) -> Result<(), String>>;
+type Repos = Arc<dyn Fn() -> Result<(Vec<Repo>, Source), LoadError> + Send + Sync>;
+type Apply = Arc<dyn Fn(&str, u64, &Edit) -> Result<(), EditError> + Send + Sync>;
+type Create = Arc<dyn Fn(&str, &Draft) -> Result<Issue, SendError> + Send + Sync>;
 
 #[derive(Clone)]
 struct Backend {
     fetch: Fetch,
     create: Create,
-    /// `None` if the setting is invalid.
+    repos: Repos,
+    /// `None` until one is chosen.
     repo: Option<String>,
+    /// Set with `SUMI_REPO`, so it cannot be changed in the app.
+    pinned: bool,
+    dir_for: DirFor,
+    remember: Remember,
     /// Where unsent todos and the cached list are kept. `None` if there is no place for them.
     dir: Option<PathBuf>,
     apply: Apply,
@@ -276,10 +307,18 @@ struct Sumi {
     /// What keeps the list from being read. Set even while a cached list is shown.
     blocked: Option<Guide>,
     guide_focus: FocusHandle,
+    repos: Vec<Repo>,
+    repos_source: Option<Source>,
+    repos_scroll: ScrollHandle,
+    repo_input: Entity<InputState>,
+    /// The highlighted row while choosing a repository.
+    choice: usize,
+    /// Counts repositories opened, to drop what was loaded for an earlier one.
+    opened: usize,
     /// The guide was on screen, so the keyboard has to go back to the input.
     guided: bool,
     login_task: Option<Task<()>>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl Sumi {
@@ -301,6 +340,13 @@ impl Sumi {
                 window.focus(&this.list_focus, cx);
             }
         });
+        let repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("名前で絞り込む"));
+        let repo_enter =
+            cx.subscribe_in(&repo_input, window, |this, _, event, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.choose(cx),
+                InputEvent::Change => this.highlight(0, cx),
+                _ => {}
+            });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.check_again(cx);
@@ -308,12 +354,6 @@ impl Sumi {
         });
         input.update(cx, |input, cx| input.focus(window, cx));
 
-        let (drafts, startup_error) = match backend.dir.as_deref().map(drafts::load) {
-            Some(Ok(drafts)) => (drafts, None),
-            Some(Err(error)) => (Vec::new(), Some(error.into())),
-            None => (Vec::new(), None),
-        };
-        let issues = backend.dir.as_deref().and_then(storage::load_cache);
         let mut this = Self {
             input,
             title_input,
@@ -321,87 +361,90 @@ impl Sumi {
             list_focus: cx.focus_handle(),
             selected: [0; 3],
             scroll: Default::default(),
-            drafts,
+            drafts: Vec::new(),
             created: Vec::new(),
-            cached: issues.is_some(),
-            issues,
+            cached: false,
+            issues: None,
             view: View::Inbox,
             loading: false,
             error: None,
-            startup_error,
+            startup_error: None,
             backend,
             changes: HashMap::new(),
             guide: None,
             blocked: None,
             guide_focus: cx.focus_handle(),
             guided: false,
+            repos: Vec::new(),
+            repos_source: None,
+            repos_scroll: ScrollHandle::new(),
+            repo_input,
+            choice: 0,
+            opened: 0,
             login_task: None,
-            _subscriptions: [appearance, enter, title_enter, activation],
+            _subscriptions: [appearance, enter, title_enter, activation, repo_enter],
         };
+        this.open_repo();
         this.reload(cx);
         this
     }
 
+    /// Starts over with what is saved here for the current repository.
+    fn open_repo(&mut self) {
+        let dir = self.backend.dir.as_deref();
+        (self.drafts, self.startup_error) = match dir.map(drafts::load) {
+            Some(Ok(drafts)) => (drafts, None),
+            Some(Err(error)) => (Vec::new(), Some(error.into())),
+            None => (Vec::new(), None),
+        };
+        self.issues = dir.and_then(storage::load_cache);
+        self.cached = self.issues.is_some();
+        self.created.clear();
+        self.changes.clear();
+        self.editing = None;
+        self.error = None;
+        self.blocked = None;
+        self.view = View::Inbox;
+        self.selected = [0; 3];
+        self.loading = false;
+        self.opened += 1;
+    }
+
     /// Refetches the list in the background. On failure, keeps the current list and shows the error.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.backend.repo.clone() else {
+            return self.load_repos(cx);
+        };
         if self.loading {
             return;
         }
         self.loading = true;
         cx.notify();
 
+        let opened = self.opened;
         let fetch = self.backend.fetch.clone();
-        let result = cx.background_executor().spawn(async move { fetch() });
+        let result = cx.background_executor().spawn(async move { fetch(&repo) });
         cx.spawn(async move |this, cx| {
             let result = result.await;
             this.update(cx, |this, cx| {
+                if this.opened != opened {
+                    return;
+                }
                 this.loading = false;
-                let failed = match result {
+                match result {
                     Ok(issues) => {
-                        this.guide = None;
+                        // Choosing another repository goes on undisturbed.
+                        if this.guide != Some(Guide::Choose) {
+                            this.guide = None;
+                        }
                         this.blocked = None;
                         this.error = None;
                         this.replace_issues(issues, cx);
                         this.created.clear();
                         this.cached = false;
                         this.save_cache();
-                        None
                     }
-                    Err(LoadError::SignedOut { refused }) => {
-                        this.block(Guide::Start);
-                        Some(if refused {
-                            "GitHubへのログインが無効になりました".to_string()
-                        } else if this.guide.is_some() {
-                            // The guide says so itself.
-                            String::new()
-                        } else {
-                            "GitHubにログインしていません".to_string()
-                        })
-                    }
-                    Err(LoadError::NoAccess(source)) => {
-                        this.block(Guide::NoAccess(source));
-                        Some(if this.guide.is_some() {
-                            String::new()
-                        } else {
-                            "リポジトリが見つからないか、権限がありません".to_string()
-                        })
-                    }
-                    Err(LoadError::Failed(error)) => {
-                        // Logged in, so the list can show what went wrong.
-                        if this.guide == Some(Guide::Checking) {
-                            this.guide = None;
-                        }
-                        this.blocked = None;
-                        Some(error)
-                    }
-                };
-                if let Some(mut error) = failed
-                    && !matches!(this.guide, Some(Guide::Starting | Guide::Waiting(_)))
-                {
-                    if this.cached && this.guide.is_none() {
-                        error.push_str("。前回の一覧を表示しています");
-                    }
-                    this.error = (!error.is_empty()).then(|| error.into());
+                    Err(error) => this.cannot_load(error),
                 }
                 // Later reloads start after these changes reached GitHub.
                 this.changes
@@ -411,6 +454,46 @@ impl Sumi {
             .ok();
         })
         .detach();
+    }
+
+    /// Says why nothing could be loaded, in the guide or above the cached list.
+    fn cannot_load(&mut self, error: LoadError) {
+        let mut message = match error {
+            LoadError::SignedOut { refused } => {
+                self.block(Guide::Start);
+                if refused {
+                    "GitHubへのログインが無効になりました".to_string()
+                } else if self.guide.is_some() {
+                    // The guide says so itself.
+                    String::new()
+                } else {
+                    "GitHubにログインしていません".to_string()
+                }
+            }
+            LoadError::NoAccess(source) => {
+                self.block(Guide::NoAccess(source));
+                if self.guide.is_some() {
+                    String::new()
+                } else {
+                    "リポジトリが見つからないか、権限がありません".to_string()
+                }
+            }
+            LoadError::Failed(error) => {
+                // Logged in, so the list can show what went wrong.
+                if self.guide == Some(Guide::Checking) {
+                    self.guide = None;
+                }
+                self.blocked = None;
+                error
+            }
+        };
+        if self.logging_in() {
+            return;
+        }
+        if self.cached && self.guide.is_none() {
+            message.push_str("。前回の一覧を表示しています");
+        }
+        self.error = (!message.is_empty()).then(|| message.into());
     }
 
     /// Uses the fetched list, except for changes made here while it was being fetched.
@@ -602,10 +685,11 @@ impl Sumi {
         cx.notify();
 
         let apply = self.backend.apply.clone();
+        let repo = self.backend.repo.clone().unwrap_or_default();
         let guard = self.backend.pending.start();
         let result = cx.background_executor().spawn(async move {
             let _guard = guard;
-            (apply(number, &edit), edit)
+            (apply(&repo, number, &edit), edit)
         });
         cx.spawn_in(window, async move |this, cx| {
             let (result, edit) = result.await;
@@ -862,10 +946,11 @@ impl Sumi {
         cx.notify();
 
         let create = self.backend.create.clone();
+        let repo = self.backend.repo.clone().unwrap_or_default();
         let guard = self.backend.pending.start();
         let result = cx.background_executor().spawn(async move {
             let _guard = guard;
-            create(&request)
+            create(&repo, &request)
         });
         cx.spawn(async move |this, cx| {
             let result = result.await;
@@ -1218,7 +1303,13 @@ impl Render for Sumi {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Palette::new(cx.theme().is_dark());
         if let Some(guide) = self.guide.clone() {
+            let typing = self.repo_input.focus_handle(cx);
             if !self.guide_focus.contains_focused(window, cx) {
+                window.focus(&self.guide_focus, cx);
+            }
+            if guide == Guide::Choose && self.guide_focus.is_focused(window) {
+                window.focus(&typing, cx);
+            } else if guide != Guide::Choose && typing.is_focused(window) {
                 window.focus(&self.guide_focus, cx);
             }
             self.guided = true;
@@ -1269,6 +1360,7 @@ impl Render for Sumi {
             .text_color(colors.text)
             .text_size(px(14.))
             .line_height(px(20.))
+            .on_action(cx.listener(Self::change_repo))
             .child(
                 div()
                     .key_context(ADD_CONTEXT)
@@ -1397,9 +1489,13 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             bind_keys(cx);
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([KeyBinding::new(QUIT_KEY, Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus([Menu::new("sumi").items([MenuItem::action("sumiを終了", Quit)])]);
+            cx.set_menus([Menu::new("sumi").items([
+                MenuItem::action("リポジトリを変える…", ChangeRepo),
+                MenuItem::separator(),
+                MenuItem::action("sumiを終了", Quit),
+            ])]);
 
             // On macOS the app outlives its last window, so quit explicitly.
             cx.on_window_closed(|cx, _| {
@@ -1417,23 +1513,21 @@ fn main() {
                 }),
                 ..Default::default()
             };
+            let (chosen, pinned, setting_error) = match github::repo_from_env() {
+                Ok(Some(repo)) => (Some(repo), true, None),
+                Ok(None) => (storage::load_repo(), false, None),
+                Err(error) => (None, false, Some(error)),
+            };
             let backend = Backend {
-                create: Arc::new(|draft| {
-                    let repo = github::repo_from_env().map_err(|message| SendError {
-                        message,
-                        maybe_sent: draft.maybe_sent,
-                    })?;
-                    github::create(&repo, draft)
-                }),
-                repo: github::repo_from_env().ok(),
-                dir: github::repo_from_env()
-                    .ok()
-                    .and_then(|repo| storage::dir(&repo)),
-                fetch: Arc::new(|| github::fetch_issues(&github::repo_from_env()?)),
-                apply: Arc::new(|number, edit| {
-                    let repo = github::repo_from_env()?;
-                    github::edit(&repo, number, edit)
-                }),
+                create: Arc::new(github::create),
+                repos: Arc::new(github::fetch_repos),
+                dir: chosen.as_deref().and_then(storage::dir),
+                repo: chosen,
+                pinned,
+                dir_for: Arc::new(storage::dir),
+                remember: Arc::new(storage::save_repo),
+                fetch: Arc::new(github::fetch_issues),
+                apply: Arc::new(github::edit),
                 login: Login::github(),
                 pending: Pending::default(),
             };
@@ -1445,7 +1539,11 @@ fn main() {
             })
             .detach();
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Sumi::new(backend, window, cx))
+                cx.new(|cx| {
+                    let mut sumi = Sumi::new(backend, window, cx);
+                    sumi.startup_error = sumi.startup_error.or(setting_error.map(Into::into));
+                    sumi
+                })
             })
             .detach_and_log_err(cx);
             cx.activate(true);
@@ -1460,15 +1558,15 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use auth::{Poll, Source};
+    use auth::Poll;
     use gpui_kit::{TestAppContext, VisualTestContext, component::Root};
 
     fn open(cx: &mut TestAppContext) -> (Entity<Sumi>, &mut VisualTestContext) {
-        open_with(Arc::new(|| Ok(Vec::new())), cx)
+        open_with(Arc::new(|_| Ok(Vec::new())), cx)
     }
 
     fn open_with(fetch: Fetch, cx: &mut TestAppContext) -> (Entity<Sumi>, &mut VisualTestContext) {
-        open_backend(fetch, Arc::new(|_, _| Ok(())), cx)
+        open_backend(fetch, Arc::new(|_, _, _| Ok(())), cx)
     }
 
     fn open_backend(
@@ -1476,7 +1574,7 @@ mod tests {
         apply: Apply,
         cx: &mut TestAppContext,
     ) -> (Entity<Sumi>, &mut VisualTestContext) {
-        let create: Create = Arc::new(|_| Err(not_sent()));
+        let create: Create = Arc::new(|_, _| Err(not_sent()));
         open_full(fetch, apply, create, None, cx)
     }
 
@@ -1514,7 +1612,14 @@ mod tests {
         let backend = Backend {
             fetch,
             create,
+            repos: Arc::new(|| Err(LoadError::Failed("失敗".into()))),
             repo: Some("o/r".into()),
+            pinned: false,
+            dir_for: {
+                let dir = dir.clone();
+                Arc::new(move |repo| Some(dir.as_ref()?.join(repo)))
+            },
+            remember: Arc::new(|_| Ok(())),
             dir,
             apply,
             login: no_login(),
@@ -1572,7 +1677,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn loads_issues_on_start_and_splits_them(cx: &mut TestAppContext) {
-        let (sumi, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
         cx.run_until_parked();
 
         sumi.read_with(cx, |sumi, _| {
@@ -1591,7 +1696,7 @@ mod tests {
     #[gpui_kit::test]
     fn failed_reload_keeps_list_and_next_success_clears_error(cx: &mut TestAppContext) {
         let calls = AtomicUsize::new(0);
-        let fetch: Fetch = Arc::new(move || match calls.fetch_add(1, Ordering::SeqCst) {
+        let fetch: Fetch = Arc::new(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
             1 => Err(LoadError::Failed("失敗".into())),
             _ => Ok(issues()),
         });
@@ -1628,7 +1733,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn priority_comes_first_and_is_not_repeated_as_a_label(cx: &mut TestAppContext) {
-        let (sumi, cx) = open_with(Arc::new(|| Ok(priority_issues())), cx);
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(priority_issues())), cx);
         cx.run_until_parked();
 
         sumi.read_with(cx, |sumi, _| {
@@ -1641,7 +1746,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn keys_move_between_input_list_and_views(cx: &mut TestAppContext) {
-        let (sumi, cx) = open_with(Arc::new(|| Ok(priority_issues())), cx);
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(priority_issues())), cx);
         cx.run_until_parked();
 
         // In the input, these are text rather than commands.
@@ -1666,7 +1771,7 @@ mod tests {
     #[gpui_kit::test]
     fn reload_keeps_the_same_issue_selected(cx: &mut TestAppContext) {
         let calls = AtomicUsize::new(0);
-        let fetch: Fetch = Arc::new(move || {
+        let fetch: Fetch = Arc::new(move |_| {
             let mut issues = priority_issues();
             if calls.fetch_add(1, Ordering::SeqCst) > 0 {
                 issues.remove(0);
@@ -1693,11 +1798,11 @@ mod tests {
     fn x_completes_after_the_seal_and_reopens(cx: &mut TestAppContext) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
-        let apply: Apply = Arc::new(move |number, edit| {
+        let apply: Apply = Arc::new(move |_, number, edit| {
             log.lock().unwrap().push((number, edit.clone()));
             Ok(())
         });
-        let (sumi, cx) = open_backend(Arc::new(|| Ok(priority_issues())), apply, cx);
+        let (sumi, cx) = open_backend(Arc::new(|_| Ok(priority_issues())), apply, cx);
         cx.run_until_parked();
 
         // The second `x` falls on a row that is already being completed.
@@ -1734,8 +1839,8 @@ mod tests {
     #[gpui_kit::test]
     fn failed_completion_puts_the_todo_back(cx: &mut TestAppContext) {
         let (sumi, cx) = open_backend(
-            Arc::new(|| Ok(priority_issues())),
-            Arc::new(|_, _| Err(EditError::Failed("失敗".into()))),
+            Arc::new(|_| Ok(priority_issues())),
+            Arc::new(|_, _, _| Err(EditError::Failed("失敗".into()))),
             cx,
         );
         cx.run_until_parked();
@@ -1757,7 +1862,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn stale_reload_does_not_undo_a_completion(cx: &mut TestAppContext) {
-        let (sumi, cx) = open_with(Arc::new(|| Ok(priority_issues())), cx);
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(priority_issues())), cx);
         cx.run_until_parked();
 
         sumi.update_in(cx, |sumi, window, cx| {
@@ -1778,9 +1883,9 @@ mod tests {
     #[gpui_kit::test]
     fn added_todo_becomes_an_issue(cx: &mut TestAppContext) {
         let (sumi, cx) = open_full(
-            Arc::new(|| Ok(issues())),
-            Arc::new(|_, _| Ok(())),
-            Arc::new(|draft| Ok(issue_from(9, draft))),
+            Arc::new(|_| Ok(issues())),
+            Arc::new(|_, _, _| Ok(())),
+            Arc::new(|_, draft| Ok(issue_from(9, draft))),
             None,
             cx,
         );
@@ -1801,13 +1906,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
         drafts::save(&dir, &[Draft::new("a".into())]).unwrap();
         let calls = AtomicUsize::new(0);
-        let create: Create = Arc::new(move |draft| match calls.fetch_add(1, Ordering::SeqCst) {
+        let create: Create = Arc::new(move |_, draft| match calls.fetch_add(1, Ordering::SeqCst) {
             0 => Err(not_sent()),
             _ => Ok(issue_from(9, draft)),
         });
         let (sumi, cx) = open_full(
-            Arc::new(|| Ok(Vec::new())),
-            Arc::new(|_, _| Ok(())),
+            Arc::new(|_| Ok(Vec::new())),
+            Arc::new(|_, _, _| Ok(())),
             create,
             Some(dir.clone()),
             cx,
@@ -1867,7 +1972,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn m_moves_between_inbox_and_open(cx: &mut TestAppContext) {
-        let (sumi, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
         cx.run_until_parked();
 
         cx.simulate_keystrokes("escape m");
@@ -1897,8 +2002,8 @@ mod tests {
     #[gpui_kit::test]
     fn failed_move_puts_the_todo_back(cx: &mut TestAppContext) {
         let (sumi, cx) = open_backend(
-            Arc::new(|| Ok(issues())),
-            Arc::new(|_, _| Err(EditError::Failed("失敗".into()))),
+            Arc::new(|_| Ok(issues())),
+            Arc::new(|_, _, _| Err(EditError::Failed("失敗".into()))),
             cx,
         );
         cx.run_until_parked();
@@ -1914,7 +2019,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn stale_reload_keeps_both_a_move_and_a_completion(cx: &mut TestAppContext) {
-        let (sumi, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
         cx.run_until_parked();
 
         sumi.update(cx, |sumi, _| sumi.loading = true);
@@ -1936,10 +2041,10 @@ mod tests {
     fn cached_list_shows_before_github_answers_and_when_it_fails(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
         storage::save_cache(&dir, &issues());
-        let create: Create = Arc::new(|_| Err(not_sent()));
+        let create: Create = Arc::new(|_, _| Err(not_sent()));
         let (sumi, cx) = open_full(
-            Arc::new(|| Err(LoadError::Failed("失敗".into()))),
-            Arc::new(|_, _| Ok(())),
+            Arc::new(|_| Err(LoadError::Failed("失敗".into()))),
+            Arc::new(|_, _, _| Ok(())),
             create,
             Some(dir.clone()),
             cx,
@@ -1960,12 +2065,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
         let calls = AtomicUsize::new(0);
         let (_, cx) = open_full(
-            Arc::new(|| Ok(issues())),
-            Arc::new(move |_, _| match calls.fetch_add(1, Ordering::SeqCst) {
+            Arc::new(|_| Ok(issues())),
+            Arc::new(move |_, _, _| match calls.fetch_add(1, Ordering::SeqCst) {
                 0 => Err(EditError::Failed("失敗".into())),
                 _ => Ok(()),
             }),
-            Arc::new(|draft| Ok(issue_from(9, draft))),
+            Arc::new(|_, draft| Ok(issue_from(9, draft))),
             Some(dir.clone()),
             cx,
         );
@@ -2005,11 +2110,11 @@ mod tests {
     fn e_edits_the_title_in_place(cx: &mut TestAppContext) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
-        let apply: Apply = Arc::new(move |number, edit| {
+        let apply: Apply = Arc::new(move |_, number, edit| {
             log.lock().unwrap().push((number, edit.clone()));
             Ok(())
         });
-        let (sumi, cx) = open_backend(Arc::new(|| Ok(issues())), apply, cx);
+        let (sumi, cx) = open_backend(Arc::new(|_| Ok(issues())), apply, cx);
         cx.run_until_parked();
 
         // Escape drops the change, and an unchanged title is not sent.
@@ -2045,14 +2150,16 @@ mod tests {
     #[gpui_kit::test]
     fn title_changed_elsewhere_is_shown_and_can_be_edited_again(cx: &mut TestAppContext) {
         let calls = AtomicUsize::new(0);
-        let apply: Apply = Arc::new(move |_, edit| match calls.fetch_add(1, Ordering::SeqCst) {
-            0 => Err(EditError::TitleChanged("latest".into())),
-            _ => {
-                assert!(matches!(edit, Edit::Title { from, .. } if from == "latest"));
-                Ok(())
-            }
-        });
-        let (sumi, cx) = open_backend(Arc::new(|| Ok(issues())), apply, cx);
+        let apply: Apply = Arc::new(
+            move |_, _, edit| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(EditError::TitleChanged("latest".into())),
+                _ => {
+                    assert!(matches!(edit, Edit::Title { from, .. } if from == "latest"));
+                    Ok(())
+                }
+            },
+        );
+        let (sumi, cx) = open_backend(Arc::new(|_| Ok(issues())), apply, cx);
         cx.run_until_parked();
 
         cx.simulate_keystrokes("escape e");
@@ -2075,7 +2182,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn editing_ends_if_the_todo_leaves_the_view(cx: &mut TestAppContext) {
-        let (sumi, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
         cx.run_until_parked();
 
         cx.simulate_keystrokes("escape e");
@@ -2095,7 +2202,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn o_opens_the_issue(cx: &mut TestAppContext) {
-        let (_, cx) = open_with(Arc::new(|| Ok(issues())), cx);
+        let (_, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
         cx.run_until_parked();
 
         cx.simulate_keystrokes("escape o");
@@ -2111,7 +2218,7 @@ mod tests {
         access: Arc<Mutex<Result<(), LoadError>>>,
         cx: &mut TestAppContext,
     ) -> (Entity<Sumi>, &mut VisualTestContext) {
-        let fetch: Fetch = Arc::new(move || match &*access.lock().unwrap() {
+        let fetch: Fetch = Arc::new(move |_| match &*access.lock().unwrap() {
             Ok(()) => Ok(issues()),
             Err(LoadError::NoAccess(source)) => Err(LoadError::NoAccess(*source)),
             Err(_) => Err(LoadError::SignedOut { refused: false }),
@@ -2241,6 +2348,111 @@ mod tests {
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("escape");
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
+    }
+
+    fn repo(name: &str, private: bool) -> Repo {
+        let json = format!(r#"{{"full_name": "{name}", "private": {private}}}"#);
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn first_run_asks_for_a_repository(cx: &mut TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let fetch: Fetch = Arc::new(move |repo| {
+            log.lock().unwrap().push(repo.to_string());
+            Ok(issues())
+        });
+        let (sumi, cx) = open_with(fetch, cx);
+        cx.run_until_parked();
+        let remembered = Arc::new(Mutex::new(None));
+        let log = remembered.clone();
+        sumi.update(cx, |sumi, cx| {
+            sumi.backend.repo = None;
+            sumi.backend.repos = Arc::new(|| {
+                let repos = vec![
+                    repo("o/todos", true),
+                    repo("o/app", false),
+                    repo("o/api", true),
+                ];
+                Ok((repos, Source::GitHubCli))
+            });
+            sumi.backend.remember = Arc::new(move |repo| {
+                *log.lock().unwrap() = Some(repo.to_string());
+                Ok(())
+            });
+            sumi.open_repo();
+            sumi.reload(cx);
+        });
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, Some(Guide::Choose)));
+
+        // There is nothing to go back to yet.
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("ap");
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, None);
+            assert_eq!(sumi.backend.repo.as_deref(), Some("o/api"));
+            assert_eq!(numbers(sumi, View::Inbox), [3]);
+        });
+        assert_eq!(remembered.lock().unwrap().as_deref(), Some("o/api"));
+        assert_eq!(*asked.lock().unwrap(), ["o/r", "o/api"]);
+        cx.simulate_input("a");
+        sumi.read_with(cx, |sumi, cx| assert_eq!(sumi.input.read(cx).value(), "a"));
+    }
+
+    #[gpui_kit::test]
+    fn repository_can_be_changed_by_typing_its_name(cx: &mut TestAppContext) {
+        let fetch: Fetch = Arc::new(|repo| Ok(if repo == "o/r" { issues() } else { Vec::new() }));
+        let (sumi, cx) = open_with(fetch, cx);
+        cx.run_until_parked();
+
+        // A todo that could not be sent belongs to the first repository.
+        cx.simulate_input("a");
+        cx.simulate_keystrokes(&format!("enter {CHANGE_REPO_KEY}"));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.guide, None);
+            assert_eq!(sumi.drafts.len(), 1);
+        });
+
+        cx.simulate_keystrokes(CHANGE_REPO_KEY);
+        cx.simulate_input("o/other");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.backend.repo.as_deref(), Some("o/other"));
+            assert!(sumi.drafts.is_empty());
+            assert!(numbers(sumi, View::Inbox).is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn repository_stays_while_something_is_being_sent(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
+        cx.run_until_parked();
+        sumi.update(cx, |sumi, _| {
+            let mut draft = Draft::new("a".into());
+            draft.sending = true;
+            sumi.drafts = vec![draft];
+        });
+        cx.simulate_keystrokes(CHANGE_REPO_KEY);
+        cx.simulate_input("o/other");
+        cx.simulate_keystrokes("enter");
+        sumi.update(cx, |sumi, _| {
+            assert_eq!(sumi.backend.repo.as_deref(), Some("o/r"));
+            assert!(sumi.error.is_some());
+            sumi.guide = None;
+            sumi.backend.pinned = true;
+        });
+        cx.run_until_parked();
+
+        // SUMI_REPO wins over choosing.
+        cx.simulate_keystrokes(CHANGE_REPO_KEY);
         sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, None));
     }
 }

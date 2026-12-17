@@ -115,10 +115,6 @@ h1 { font-size: clamp(40px, 7vw, 78px); line-height: 1.1; letter-spacing: -.025e
 .install li::before { content: counter(step); position: absolute; left: 0; top: 0; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 7px; background: var(--red); color: #1b1110; font-weight: 600; font-size: 16px; }
 .install h3 { font-size: 20px; margin-bottom: 6px; }
 .install .sub { margin-top: 10px; color: var(--muted); font-size: 15px; }
-.cmd { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 8px 8px 8px 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
-.cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; }
-.cmd button { min-height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; background: none; color: var(--text); font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer; }
-.cmd button:hover { background: var(--select); }
 footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
 footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 28px; padding-block: 32px; }
 footer span { margin-right: auto; }

@@ -1,7 +1,7 @@
 [package]
 name = "sumi"
 description = "GitHub issueを裏側に使う、個人用の速いtodoアプリ"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -16,3 +16,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=1.0.0", features = ["test-support"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

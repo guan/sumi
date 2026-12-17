@@ -3,26 +3,36 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    Sizable as _, StyledExt as _,
+    ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    input::Input,
 };
 use gpui_kit::{
-    ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    App, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     Sumi,
     auth::{self, DeviceCode, Poll, Source},
+    github::{self, LoadError},
     palette::Palette,
     render_hint,
 };
 
 pub const GUIDE_CONTEXT: &str = "Guide";
+pub const CHOOSE_CONTEXT: &str = "ChooseRepo";
+const NEW_REPO: &str = "https://github.com/new?name=todos&visibility=private";
+const CHANGE_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘,"
+} else {
+    "Ctrl+,"
+};
 const GH_LOGIN: &str = "gh auth login";
 const GH_SITE: &str = "https://cli.github.com";
 
-gpui_kit::actions!(guide, [Proceed, Back]);
+gpui_kit::actions!(guide, [Proceed, Back, NextRepo, PreviousRepo, ChangeRepo]);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Guide {
@@ -33,6 +43,8 @@ pub enum Guide {
     Waiting(SharedString),
     /// Logged in. Reading the list for the first time.
     Checking,
+    /// Choosing the repository that holds the todos.
+    Choose,
     /// Logged in, but the repository cannot be seen.
     NoAccess(Source),
 }
@@ -58,12 +70,138 @@ impl Login {
 }
 
 impl Sumi {
+    /// Lists the repositories to choose from in the background.
+    pub fn load_repos(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        cx.notify();
+
+        let opened = self.opened;
+        let repos = self.backend.repos.clone();
+        let result = cx.background_executor().spawn(async move { repos() });
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            this.update(cx, |this, cx| {
+                if this.opened != opened {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok((repos, source)) => {
+                        this.repos = repos;
+                        this.repos_source = Some(source);
+                        this.error = None;
+                        if !this.logging_in() {
+                            this.guide = Some(Guide::Choose);
+                        }
+                    }
+                    Err(LoadError::Failed(error)) => {
+                        // A name can still be typed in.
+                        if !this.logging_in() {
+                            this.guide = Some(Guide::Choose);
+                            this.error = Some(error.into());
+                        }
+                    }
+                    Err(error) => this.cannot_load(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn logging_in(&self) -> bool {
+        matches!(self.guide, Some(Guide::Starting | Guide::Waiting(_)))
+    }
+
+    pub fn change_repo(&mut self, _: &ChangeRepo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.logging_in() {
+            return;
+        }
+        if self.backend.pinned {
+            self.error = Some(
+                "リポジトリは SUMI_REPO で指定されています。変えるには、外して起動し直してください"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.commit_title(window, cx);
+        self.guide = Some(Guide::Choose);
+        self.error = None;
+        self.choice = 0;
+        self.repo_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.load_repos(cx);
+        cx.notify();
+    }
+
+    /// The repositories matching what is typed. A full name that is not listed is offered as is,
+    /// without knowing whether it is private.
+    fn candidates(&self, cx: &App) -> Vec<(String, Option<bool>)> {
+        let typed = self.repo_input.read(cx).value().trim().to_string();
+        let query = typed.to_lowercase();
+        let mut found: Vec<_> = self
+            .repos
+            .iter()
+            .filter(|repo| repo.full_name.to_lowercase().contains(&query))
+            .map(|repo| (repo.full_name.clone(), Some(repo.private)))
+            .collect();
+        let listed = found.iter().any(|(name, _)| name.to_lowercase() == query);
+        if !listed && let Some(name) = github::parse_repo(&typed) {
+            found.push((name, None));
+        }
+        found
+    }
+
+    pub fn next_repo(&mut self, _: &NextRepo, _: &mut Window, cx: &mut Context<Self>) {
+        self.highlight(self.choice + 1, cx);
+    }
+
+    pub fn previous_repo(&mut self, _: &PreviousRepo, _: &mut Window, cx: &mut Context<Self>) {
+        self.highlight(self.choice.saturating_sub(1), cx);
+    }
+
+    pub fn highlight(&mut self, choice: usize, cx: &mut Context<Self>) {
+        self.choice = choice.min(self.candidates(cx).len().saturating_sub(1));
+        self.repos_scroll.scroll_to_item(self.choice);
+        cx.notify();
+    }
+
+    pub fn choose(&mut self, cx: &mut Context<Self>) {
+        if self.guide != Some(Guide::Choose) {
+            return;
+        }
+        let Some((repo, _)) = self.candidates(cx).into_iter().nth(self.choice) else {
+            return;
+        };
+        cx.notify();
+        // Results that arrive later would be mixed into the other repository.
+        let changing = |change: &crate::Change| change.sending || change.sealing;
+        if self.drafts.iter().any(|draft| draft.sending) || self.changes.values().any(changing) {
+            self.error = Some("送信が終わってから、もう一度選んでください".into());
+            return;
+        }
+        let saved = (self.backend.remember)(&repo);
+        self.backend.dir = (self.backend.dir_for)(&repo);
+        self.backend.repo = Some(repo);
+        self.open_repo();
+        if let Err(error) = saved {
+            self.startup_error = Some(error.into());
+        }
+        self.guide = self.issues.is_none().then_some(Guide::Checking);
+        self.reload(cx);
+    }
+
     /// The list cannot be read until the user does something about it.
     pub fn block(&mut self, guide: Guide) {
         // A cached list is still useful, so do not cover it uninvited.
         let covering = self.issues.is_none() || self.guide.is_some();
         // A reload from before this login says nothing about it.
-        if covering && !matches!(self.guide, Some(Guide::Starting | Guide::Waiting(_))) {
+        if covering && !self.logging_in() {
             self.guide = Some(guide.clone());
         }
         self.blocked = Some(guide);
@@ -77,8 +215,11 @@ impl Sumi {
 
     /// The user may have logged in or given access in another app.
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.guide, Some(Guide::Start | Guide::NoAccess(_))) {
-            self.reload(cx);
+        match self.guide {
+            Some(Guide::Start | Guide::NoAccess(_)) => self.reload(cx),
+            // A repository may have been created or added on GitHub.
+            Some(Guide::Choose) => self.load_repos(cx),
+            _ => {}
         }
     }
 
@@ -97,7 +238,14 @@ impl Sumi {
                 self.login_task = None;
                 self.guide = Some(Guide::Start);
             }
-            Some(Guide::Start | Guide::NoAccess(_)) if self.issues.is_some() => self.guide = None,
+            Some(Guide::Start | Guide::NoAccess(_) | Guide::Choose) if self.issues.is_some() => {
+                self.guide = None;
+                self.error = None;
+            }
+            Some(Guide::Choose) if self.blocked.is_some() => {
+                self.guide = self.blocked.clone();
+                self.error = None;
+            }
             _ => return,
         }
         cx.notify();
@@ -183,7 +331,7 @@ impl Sumi {
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let repo = self.backend.repo.as_deref().unwrap_or_default();
+        let repo = self.backend.repo.as_deref();
         let browser = self.backend.login.available;
         let title = |text: &'static str| {
             div()
@@ -198,9 +346,12 @@ impl Sumi {
         let page = match guide {
             Guide::Start => page
                 .child(title("sumi へようこそ"))
-                .child(muted(format!(
-                    "todoは、GitHubの {repo} にissueとして保存します。はじめに、GitHubにログインしてください。"
-                )))
+                .child(muted(match repo {
+                    Some(repo) => format!(
+                        "todoは、GitHubの {repo} にissueとして保存します。はじめに、GitHubにログインしてください。"
+                    ),
+                    None => "todoは、あなたのGitHubのリポジトリにissueとして保存します。はじめに、GitHubにログインしてください。".into(),
+                }))
                 .when(browser, |page| {
                     page.child(
                         Button::new("browser-login")
@@ -228,7 +379,7 @@ impl Sumi {
                         .py_3()
                         .rounded(px(8.))
                         .bg(colors.selection)
-                        .font_family("Menlo")
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_size(px(26.))
                         .line_height(px(34.))
                         .child(code.clone()),
@@ -255,13 +406,17 @@ impl Sumi {
                 )
                 .child(muted("承認されると、自動で先へ進みます…".into())),
             Guide::Checking => page
-                .child(title("ログインしました"))
-                .child(muted("todoを読み込んでいます…".into())),
+                .child(title("もうすぐ始められます"))
+                .child(muted("読み込んでいます…".into())),
+            Guide::Choose => page.child(title("todoを置くリポジトリ")).child(self.render_choices(colors, cx)),
             Guide::NoAccess(Source::Browser) => page
                 .child(title("あと少しです"))
-                .child(muted(format!(
-                    "ログインできました。次に、sumiが {repo} を使えるようにしてください。GitHubのページで「Only select repositories」を選び、{repo} を指定します。"
-                )))
+                .child(muted(match repo {
+                    Some(repo) => format!(
+                        "ログインできました。次に、sumiが {repo} を使えるようにしてください。GitHubのページで「Only select repositories」を選び、{repo} を指定します。"
+                    ),
+                    None => "ログインできました。次に、todoを置くリポジトリを、sumiが使えるようにしてください。GitHubのページで「Only select repositories」を選んで指定します。".into(),
+                }))
                 .child(
                     Button::new("give-access")
                         .primary()
@@ -270,14 +425,13 @@ impl Sumi {
                         .label("GitHubで許可する")
                         .on_click(|_, _, cx| cx.open_url(&auth::install_url())),
                 )
-                .child(muted(format!(
-                    "許可して戻ると、自動で先へ進みます。進まないときは、GitHubに {repo} があるか確かめてください。"
-                )))
+                .child(muted("許可して戻ると、自動で先へ進みます。".into()))
                 .child(
                     div()
                         .flex()
                         .gap_1()
                         .ml(px(-8.))
+                        .children(self.other_repo_button(cx))
                         .child(
                             Button::new("check-again")
                                 .ghost()
@@ -297,12 +451,9 @@ impl Sumi {
             Guide::NoAccess(_) => page
                 .child(title("リポジトリが見つかりません"))
                 .child(muted(format!(
-                    "ログインはできていますが、{repo} が見つからないか、見る権限がありません。"
+                    "ログインはできていますが、{} が見つからないか、見る権限がありません。",
+                    repo.unwrap_or("リポジトリ")
                 )))
-                .child(muted(
-                    "ほかのリポジトリを使うときは、環境変数 SUMI_REPO に owner/name の形で指定して、起動し直してください。"
-                        .into(),
-                ))
                 .child(
                     Button::new("check-again")
                         .primary()
@@ -311,6 +462,7 @@ impl Sumi {
                         .loading(self.loading)
                         .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
                 )
+                .children(self.other_repo_button(cx))
                 .when(browser, |page| {
                     page.child(
                         Button::new("browser-login")
@@ -327,6 +479,7 @@ impl Sumi {
             .track_focus(&self.guide_focus)
             .on_action(cx.listener(Self::guide_proceed))
             .on_action(cx.listener(Self::guide_back))
+            .on_action(cx.listener(Self::change_repo))
             .v_flex()
             .size_full()
             .bg(colors.background)
@@ -342,12 +495,18 @@ impl Sumi {
                     .px(px(40.))
                     .gap_4()
                     .child(page)
-                    .children(self.error.clone().map(|error| {
-                        div()
-                            .text_size(px(13.))
-                            .text_color(colors.vermilion)
-                            .child(error)
-                    })),
+                    .children(
+                        [&self.startup_error, &self.error]
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .map(|error| {
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(colors.vermilion)
+                                    .child(error)
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -365,6 +524,131 @@ impl Sumi {
                             .into_iter()
                             .map(|(keys, label)| render_hint(keys, label, colors)),
                     ),
+            )
+    }
+
+    fn other_repo_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        (!self.backend.pinned && self.backend.repo.is_some()).then(|| {
+            Button::new("other-repo")
+                .ghost()
+                .small()
+                .label("別のリポジトリを選ぶ")
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.change_repo(&ChangeRepo, window, cx)),
+                )
+        })
+    }
+
+    fn render_choices(&self, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let candidates = self.candidates(cx);
+        let public = candidates
+            .get(self.choice)
+            .is_some_and(|(_, private)| *private == Some(false));
+        let empty = candidates.is_empty().then(|| {
+            div()
+                .px(px(10.))
+                .py(px(7.))
+                .text_color(colors.muted)
+                .child(if self.loading {
+                    "読み込み中…"
+                } else {
+                    "見つかりません。owner/name の形で入力すると指定できます"
+                })
+        });
+        let rows: Vec<_> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, private))| {
+                div()
+                    .id(("repo", index))
+                    .flex()
+                    .gap_3()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .when(index == self.choice, |row| row.bg(colors.selection))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(colors.muted)
+                            .child(match private {
+                                Some(true) => "非公開",
+                                Some(false) => "公開",
+                                None => "入力した名前",
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choice = index;
+                        this.choose(cx);
+                    }))
+            })
+            .collect();
+
+        div()
+            .v_flex()
+            .w_full()
+            .gap_2()
+            .child(div().text_color(colors.muted).child(format!(
+                "選んだリポジトリのissueが、todoになります。あとから {CHANGE_KEYS} で変えられます。"
+            )))
+            .child(
+                div()
+                    .key_context(CHOOSE_CONTEXT)
+                    .on_action(cx.listener(Self::next_repo))
+                    .on_action(cx.listener(Self::previous_repo))
+                    .border_b_1()
+                    .border_color(colors.line)
+                    .child(Input::new(&self.repo_input).appearance(false)),
+            )
+            .child(
+                div()
+                    .id("repos")
+                    .v_flex()
+                    .h(px(238.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.repos_scroll)
+                    .children(empty)
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .min_h(px(22.))
+                    .text_size(px(13.))
+                    .text_color(colors.vermilion)
+                    .when(public, |note| {
+                        note.child("公開のリポジトリです。書いたtodoは誰でも見られます。")
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .ml(px(-8.))
+                    .child(
+                        Button::new("new-repo")
+                            .ghost()
+                            .small()
+                            .label("新しく作る")
+                            .on_click(|_, _, cx| cx.open_url(NEW_REPO)),
+                    )
+                    .when(self.repos_source == Some(Source::Browser), |buttons| {
+                        buttons.child(
+                            Button::new("add-repo")
+                                .ghost()
+                                .small()
+                                .label("sumiが使えるリポジトリを増やす")
+                                .on_click(|_, _, cx| cx.open_url(&auth::install_url())),
+                        )
+                    }),
             )
     }
 
@@ -398,7 +682,11 @@ impl Sumi {
                     .py_1()
                     .rounded(px(6.))
                     .bg(colors.selection)
-                    .child(div().font_family("Menlo").child(GH_LOGIN))
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(GH_LOGIN),
+                    )
                     .child(
                         Button::new("copy-gh")
                             .ghost()
@@ -445,16 +733,22 @@ impl Sumi {
             Guide::Waiting(_) => Some("ページを開き直す"),
             Guide::NoAccess(Source::Browser) => Some("GitHubで許可する"),
             Guide::NoAccess(_) => Some("もう一度確認"),
+            Guide::Choose => Some("これにする"),
             Guide::Starting | Guide::Checking => None,
         };
         let escape = match guide {
             Guide::Starting | Guide::Waiting(_) => Some("やめる"),
-            Guide::Start | Guide::NoAccess(_) if self.issues.is_some() => Some("一覧へ"),
+            Guide::Start | Guide::NoAccess(_) | Guide::Choose if self.issues.is_some() => {
+                Some("一覧へ")
+            }
+            Guide::Choose if self.blocked.is_some() => Some("戻る"),
             _ => None,
         };
         let hint = |keys, label: Option<_>| label.map(|label| (keys, label));
-        hint("enter", enter)
+        let arrows = (*guide == Guide::Choose).then_some("選ぶ");
+        hint("↑ ↓", arrows)
             .into_iter()
+            .chain(hint("enter", enter))
             .chain(hint("esc", escape))
             .collect()
     }
