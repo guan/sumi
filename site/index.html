@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sumi | GitHubのissueを使う、Mac用のtodoアプリ</title>
+<meta name="description" content="sumiは、GitHubのissueをそのまま使うMac用の小さなtodoアプリです。1行で書いて、キーボードだけで片づけます。">
+<meta name="theme-color" content="#141312">
+<meta property="og:type" content="website">
+<meta property="og:title" content="sumi">
+<meta property="og:description" content="GitHubのissueをそのまま使う、Mac用の小さなtodoアプリ">
+<meta property="og:url" content="https://guan.github.io/sumi/">
+<meta property="og:image" content="https://guan.github.io/sumi/icon.png">
+<link rel="icon" href="favicon.png">
+<link rel="stylesheet" href="style.css">
+<script src="brush.js" defer></script>
+<script src="demo.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">本文へ</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#"><img src="icon.png" alt="" width="30" height="30">sumi</a>
+    <nav aria-label="ページ内">
+      <a href="#keys">操作</a>
+      <a href="#inbox">Inbox</a>
+      <a href="#install">はじめ方</a>
+      <a href="https://github.com/guan/sumi">GitHub</a>
+    </nav>
+    <a class="button primary small" href="https://github.com/guan/sumi/releases/latest">ダウンロード</a>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero wrap">
+    <canvas id="brush" width="520" height="452" role="img" aria-label="筆で書いたチェックと、朱の印"></canvas>
+    <h1>書いて、済ませる。</h1>
+    <p class="lead">sumiは、GitHubのissueをそのまま使う<wbr>Mac用の小さなtodoアプリです。<br class="wide">1行で書いて、キーボードだけで片づけます。</p>
+    <p class="actions">
+      <a class="button primary" href="https://github.com/guan/sumi/releases/latest">Mac版をダウンロード</a>
+      <a class="button" href="https://github.com/guan/sumi">GitHubで見る</a>
+    </p>
+    <p class="note">Apple SiliconのMacに対応。無料です。</p>
+  </section>
+
+  <section class="wrap three" aria-label="特長">
+    <div><h2>すぐ書ける</h2><p>開いたら、もう入力欄にいます。1行書いてEnterを押すだけ。<code>#dev</code> と添えればラベルも付きます。</p></div>
+    <div><h2>待たせない</h2><p>前回の一覧をすぐに出し、操作は先に画面へ映します。送信はそのあと。Rustで書いています。</p></div>
+    <div><h2>データはGitHubに</h2><p>todoはあなたのリポジトリのissueです。専用のサーバーはありません。スマホではGitHubのアプリで見られます。</p></div>
+  </section>
+
+  <section class="stage" aria-labelledby="try">
+    <div class="wrap">
+      <h2 id="try" class="visually-hidden">触って試す</h2>
+      <div id="demo" class="window" tabindex="0" role="group" aria-label="sumiのデモ">
+        <div class="titlebar" aria-hidden="true"><i></i><i></i><i></i><span>sumi</span></div>
+        <form class="add"><span aria-hidden="true">＋</span><input type="text" placeholder="やることを書く" aria-label="やることを書く" autocomplete="off" enterkeyhint="done"></form>
+        <div class="tabs"></div>
+        <ul class="rows"></ul>
+        <div class="hints" aria-hidden="true"></div>
+      </div>
+      <p class="note">このまま触れます。丸を押すと完了。<kbd>j</kbd> <kbd>k</kbd> や <kbd>x</kbd> も使えます。デモなので、どこにも保存しません。</p>
+      <p class="visually-hidden" aria-live="polite" id="said"></p>
+    </div>
+  </section>
+
+  <section class="wrap split" id="keys">
+    <div>
+      <h2><span class="phrase">手は、キーボードに</span><span class="phrase">置いたまま。</span></h2>
+      <p>移動も、完了も、題名の直しも、1つのキーで済みます。いま使えるキーは画面の下に出るので、覚えておく必要はありません。</p>
+    </div>
+    <dl class="keys">
+      <div><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>上下に移動</dd></div>
+      <div><dt><kbd>x</kbd></dt><dd>完了。もう一度で再開</dd></div>
+      <div><dt><kbd>m</kbd></dt><dd>InboxとOpenの間を移す</dd></div>
+      <div><dt><kbd>e</kbd></dt><dd>題名をその場で直す</dd></div>
+      <div><dt><kbd>o</kbd></dt><dd>issueをブラウザで開く</dd></div>
+      <div><dt><kbd>n</kbd></dt><dd>新しく書く</dd></div>
+      <div><dt><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></dt><dd>Inbox、Open、完了を切り替え</dd></div>
+    </dl>
+  </section>
+
+  <section class="wrap split flip" id="inbox">
+    <div>
+      <h2><span class="phrase">まずInboxへ。</span><span class="phrase">整理は、あとで。</span></h2>
+      <p>思いついたことは、すべてInboxに入ります。手が空いたら見直して、やると決めたものだけを <kbd>m</kbd> でOpenへ。</p>
+      <p><code>high-priority</code> のラベルが付いたtodoは、朱の丸でいちばん上に並びます。</p>
+    </div>
+    <div class="flow" aria-hidden="true">
+      <p><b>Inbox</b><span><i class="ring"></i>写真を整理する</span></p>
+      <p class="arrow"><kbd>m</kbd></p>
+      <p><b>Open</b><span><i class="ring hot"></i>請求書を送る</span><span><i class="ring"></i>写真を整理する</span></p>
+      <p class="arrow"><kbd>x</kbd></p>
+      <p><b>完了</b><span class="done"><i class="seal"></i>写真を整理する</span></p>
+    </div>
+  </section>
+
+  <section class="wrap split">
+    <div>
+      <h2><span class="phrase">書いたものは、</span><span class="phrase">なくさない。</span></h2>
+      <p>電波が切れて送れなかったtodoは「未送信」として残り、アプリを閉じても消えません。つながったら <kbd>Enter</kbd> で送り直せます。</p>
+      <p>題名がほかの端末で変わっていたら、上書きせずに知らせます。</p>
+    </div>
+    <div class="unsent" aria-hidden="true"><i class="ring dash"></i><span>帰りに牛乳を買う</span><em>未送信</em></div>
+  </section>
+
+  <section class="wrap install" id="install">
+    <h2>はじめ方</h2>
+    <ol>
+      <li>
+        <h3>アプリを入れる</h3>
+        <p><a href="https://github.com/guan/sumi/releases/latest">最新版のzip</a>を開き、<code>sumi.app</code> をアプリケーションに移します。</p>
+        <p class="sub">Appleの公証を受けていないため、初回は開けません。一度開いてから、「システム設定 &gt; プライバシーとセキュリティ」で許可してください。</p>
+      </li>
+      <li>
+        <h3>GitHubにログインする</h3>
+        <p><a href="https://cli.github.com/">GitHub CLI</a>でログインします。</p>
+        <div class="cmd"><code>gh auth login</code><button type="button">コピー</button></div>
+      </li>
+      <li>
+        <h3>todoを置くリポジトリを選んで開く</h3>
+        <p>自分のリポジトリを指定して開きます。<code>you/todos</code> は置き換えてください。</p>
+        <div class="cmd"><code>open --env SUMI_REPO=you/todos /Applications/sumi.app</code><button type="button">コピー</button></div>
+        <p class="sub">人に見られたくないtodoは、非公開のリポジトリに置いてください。</p>
+      </li>
+    </ol>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>sumi。名前は「済み」と「墨」から。</span>
+    <a href="https://github.com/guan/sumi/releases">更新履歴</a>
+    <a href="https://github.com/guan/sumi/issues">不具合を知らせる</a>
+  </div>
+</footer>
+</body>
+</html>

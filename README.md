@@ -78,6 +78,14 @@ The script also makes a zip for releases. The app is not notarized by Apple, so 
 
 The icon is drawn by `assets/icon.swift`.
 
+## Website
+
+`site/` is the website at https://guan.github.io/sumi/, deployed by the `pages` workflow when it changes on `main`. It is plain HTML with no build step:
+
+```bash
+python3 -m http.server -d site
+```
+
 ## Development
 
 ```bash
