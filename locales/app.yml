@@ -32,6 +32,42 @@ choose.title:
 choose.typed:
   en: "As typed"
   ja: "入力した名前"
+due.fri:
+  en: "Fri"
+  ja: "金"
+due.mon:
+  en: "Mon"
+  ja: "月"
+due.placeholder:
+  en: "Due: fri, 12/20, +3"
+  ja: "期限: 金, 12/20, +3"
+due.sat:
+  en: "Sat"
+  ja: "土"
+due.sun:
+  en: "Sun"
+  ja: "日"
+due.thu:
+  en: "Thu"
+  ja: "木"
+due.today:
+  en: "Today"
+  ja: "今日"
+due.tomorrow:
+  en: "Tomorrow"
+  ja: "明日"
+due.tue:
+  en: "Tue"
+  ja: "火"
+due.wed:
+  en: "Wed"
+  ja: "水"
+due.yesterday:
+  en: "Yesterday"
+  ja: "昨日"
+error.bad_due:
+  en: "Could not read “%{text}” as a date. Try fri, tomorrow, 12/20 or +3."
+  ja: "「%{text}」を日付として読めませんでした。金、明日、12/20、+3 のように書いてください。"
 error.code_expired:
   en: "The code has expired. Log in again"
   ja: "コードの期限が切れました。もう一度ログインしてください"
@@ -47,6 +83,9 @@ error.drafts_unreadable:
 error.drafts_unsaved:
   en: "Could not save the unsent todos. Keep Sumi open until they are sent"
   ja: "未送信のtodoを保存できません。送信が終わるまで閉じないでください"
+error.due_field_refused:
+  en: "Sumi may not add the due date field yet. Log in again from the settings to allow it."
+  ja: "期限のフィールドを足す許可がまだありません。設定からログインし直して、許可してください。"
 error.edit_dropped:
   en: "This todo was moved elsewhere, so it was not changed to “%{text}”"
   ja: "ほかで移動されたため、「%{text}」への変更をやめました"
@@ -83,12 +122,21 @@ error.maybe_sent:
 error.no_access:
   en: "The repository was not found, or you have no access to it"
   ja: "リポジトリが見つからないか、権限がありません"
+error.no_due_field:
+  en: "To use due dates, an owner of %{owner} needs to add a date field named “%{field}” to its issue fields."
+  ja: "期限を使うには、%{owner} の管理者が、issue fieldsに「%{field}」という日付のフィールドを足す必要があります。"
+error.no_due_field_access:
+  en: "Could not read the issue fields of %{repo}."
+  ja: "%{repo} のissue fieldsを読めませんでした。"
 error.not_found:
   en: "%{repo} was not found, or you have no access to it"
   ja: "%{repo} が見つからないか、権限がありません"
 error.offline:
   en: "Could not reach GitHub"
   ja: "GitHubに接続できませんでした"
+error.prioritize:
+  en: "Could not mark %{title} as high priority: %{error}"
+  ja: "「%{title}」を優先にできませんでした: %{error}"
 error.rejected:
   en: "GitHub did not accept the content"
   ja: "GitHubが内容を受け付けませんでした"
@@ -107,6 +155,9 @@ error.repo_pinned:
 error.repo_unsaved:
   en: "Could not save the repository you chose. Choose it again the next time you open Sumi"
   ja: "選んだリポジトリを保存できませんでした。次の起動で選び直してください"
+error.set_due:
+  en: "Could not set the due date of “%{title}”. %{error}"
+  ja: "「%{title}」の期限を変えられませんでした。%{error}"
 error.settings_unsaved:
   en: "Could not save the settings. They last until you close Sumi"
   ja: "設定を保存できませんでした。閉じるまでは、この設定で動きます"
@@ -140,6 +191,9 @@ error.token_refused:
 error.unconfirmed:
   en: "Could not confirm the change on GitHub"
   ja: "GitHubで変更されたことを確認できませんでした"
+error.unprioritize:
+  en: "Could not unmark %{title} as high priority: %{error}"
+  ja: "「%{title}」の優先を外せませんでした: %{error}"
 error.unreadable:
   en: "Could not read the response from GitHub"
   ja: "GitHubの応答を読み取れませんでした"
@@ -269,15 +323,27 @@ hint.close:
 hint.done:
   en: "done"
   ja: "完了"
+hint.due:
+  en: "due date"
+  ja: "期限"
+hint.due_examples:
+  en: "blank clears it"
+  ja: "空にすると消えます"
 hint.edit:
   en: "edit"
   ja: "編集"
+hint.end_search:
+  en: "end search"
+  ja: "検索をやめる"
 hint.move:
   en: "move"
   ja: "移動"
 hint.open:
   en: "open"
   ja: "開く"
+hint.prioritize:
+  en: "priority"
+  ja: "優先"
 hint.refresh_page:
   en: "refresh page"
   ja: "詳細を更新"
@@ -296,6 +362,9 @@ hint.save:
 hint.run:
   en: "run"
   ja: "実行"
+hint.search:
+  en: "search"
+  ja: "検索"
 hint.select:
   en: "select"
   ja: "選ぶ"
@@ -314,6 +383,12 @@ hint.to_open:
 hint.to_page:
   en: "to page"
   ja: "詳細へ"
+hint.unprioritize:
+  en: "not priority"
+  ja: "優先を外す"
+hint.use_label:
+  en: "use label"
+  ja: "ラベルにする"
 hint.write:
   en: "write"
   ja: "書く"
@@ -329,6 +404,9 @@ list.loading:
 list.log_in:
   en: "Log in"
   ja: "ログインする"
+list.no_match:
+  en: "No todos match"
+  ja: "一致するtodoはありません"
 list.reload:
   en: "Reload"
   ja: "再読み込み"
@@ -369,8 +447,8 @@ page.open:
   en: "Open in the browser"
   ja: "ブラウザで開く"
 page.prefetch:
-  en: "Getting pages ready %{done}/%{total}"
-  ja: "詳細を先読み中 %{done}/%{total}"
+  en: "Caching pages %{done}/%{total}"
+  ja: "詳細をキャッシュ中 %{done}/%{total}"
 page.refresh:
   en: "Refresh this page"
   ja: "詳細を更新"
@@ -386,6 +464,9 @@ menu.settings:
 repo.list:
   en: "The list of repositories"
   ja: "リポジトリの一覧"
+search.placeholder:
+  en: "Search titles and labels"
+  ja: "題名とラベルで検索"
 settings.account:
   en: "Account"
   ja: "アカウント"
@@ -435,11 +516,14 @@ settings.on:
   en: "On"
   ja: "オン"
 settings.prefetch:
-  en: "Read pages ahead"
-  ja: "詳細の先読み"
+  en: "Cache pages"
+  ja: "詳細のキャッシュ"
 settings.prefetch_note:
-  en: "Opens pages faster. GitHub may mark their notifications as read"
-  ja: "ページが速く開きます。GitHubの通知が既読になることがあります"
+  en: "Each time the list loads, saves the pages of changed todos so they open at once. GitHub may mark their notifications as read"
+  ja: "一覧を読み込むたびに、変わったtodoのページを保存し、すぐ開けるようにします。GitHubの通知が既読になることがあります"
+settings.refresh_cache:
+  en: "Refresh all"
+  ja: "すべて取り直す"
 settings.repository:
   en: "Repository"
   ja: "リポジトリ"

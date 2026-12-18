@@ -12,6 +12,7 @@ mod platform;
 mod prefetch;
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -24,8 +25,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Context, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder as _,
-    px,
+    IntoElement, ParentElement as _, Styled as _, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use serde::Deserialize;
 
@@ -50,6 +51,10 @@ const MIN_WIDTH: f32 = 800.;
 const MAX_OPEN: usize = 5;
 /// Moving through the list quickly does not load every page on the way.
 const SETTLE_TIME: Duration = Duration::from_millis(200);
+/// Where starting a web view takes long enough to notice. WebView2 also has no saved pages to show.
+const SPARES: bool = cfg!(any(target_os = "macos", test));
+/// So that starting the spare does not slow down the page being loaded.
+const SPARE_DELAY: Duration = Duration::from_secs(1);
 
 gpui_kit::actions!(web, [RefreshPage]);
 
@@ -200,6 +205,9 @@ struct OpenedPage {
     loading: bool,
     /// Something in the page was written but not sent, so only the user may load it again.
     writing: bool,
+    /// Something has been drawn. Until then the web view stays hidden, as it would show an empty
+    /// dark area.
+    painted: bool,
     notice: Option<Notice>,
 }
 
@@ -216,6 +224,9 @@ pub struct Pages {
     failed: bool,
     /// The keyboard goes into the page as soon as it is open.
     entering: bool,
+    /// Started ahead, for the next page to be shown.
+    spare: Option<Showing>,
+    making_spare: Option<Task<()>>,
     pub prefetch: Prefetch,
     /// The list was read again, so pages may be outdated.
     pub check: bool,
@@ -236,6 +247,12 @@ impl Pages {
             dir: dir.map(Into::into),
             ..Self::default()
         }
+    }
+
+    /// Every page is loaded from GitHub the next time, as if none was on disk.
+    pub fn forget_saved(&mut self) {
+        self.saved.clear();
+        self.save();
     }
 
     /// Failures only mean loading the page from GitHub next time.
@@ -267,6 +284,12 @@ impl Pages {
             .is_some_and(|saved| saved == version)
     }
 
+    #[cfg(test)]
+    pub fn is_painted(&self, number: u64) -> bool {
+        let mut opened = self.opened.iter();
+        opened.any(|opened| opened.number == number && opened.painted)
+    }
+
     pub fn any(&self) -> Option<Rc<dyn Page>> {
         self.opened.first().map(|opened| opened.page.clone())
     }
@@ -283,6 +306,29 @@ impl Pages {
             opened.page.sync(false, false);
         }
     }
+}
+
+/// A web view for showing a page, and which todo it is for. Zero while it is spare.
+struct Showing {
+    page: Rc<dyn Page>,
+    number: Rc<Cell<u64>>,
+}
+
+/// Not inside an update: on Windows this handles window messages while it waits.
+fn open_for_showing(
+    this: &WeakEntity<Sumi>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Showing, String> {
+    let open = this
+        .update(cx, |this, _| this.backend.open_page.clone())
+        .map_err(|error| error.to_string())?;
+    let number = Rc::new(Cell::new(0));
+    let target = number.clone();
+    let report = reporter(this.clone(), cx, move |this, event, window, cx| {
+        this.page_event(target.get(), event, window, cx);
+    });
+    let page = open(report, Purpose::Show, cx)?;
+    Ok(Showing { page, number })
 }
 
 /// Whether this is the page of the issue itself, at any position in it.
@@ -331,18 +377,43 @@ impl Sumi {
         let timer = cx.background_executor().timer(SETTLE_TIME);
         self.pages.opening = Some(cx.spawn_in(window, async move |this, cx| {
             timer.await;
-            this.update(cx, |this, _| this.backend.open_page.clone())
-                .map(|open| {
-                    let report = reporter(this.clone(), cx, move |this, event, window, cx| {
-                        this.page_event(number, event, window, cx);
-                    });
-                    // Not inside an update: on Windows this handles window messages while it waits.
-                    let page = open(report, Purpose::Show, cx);
-                    this.update_in(cx, |this, window, cx| {
-                        this.page_opened(number, page, window, cx);
-                    })
-                })
-                .ok();
+            let spare = this
+                .update(cx, |this, _| this.pages.spare.take())
+                .ok()
+                .flatten();
+            let page = match spare {
+                Some(spare) => Ok(spare),
+                None => open_for_showing(&this, cx),
+            };
+            this.update_in(cx, |this, window, cx| {
+                let page = page.map(|spare| {
+                    spare.number.set(number);
+                    spare.page
+                });
+                this.page_opened(number, page, window, cx);
+                this.make_spare(window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Starts the next web view early, as starting one takes longer than loading a saved page.
+    fn make_spare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !SPARES || self.pages.spare.is_some() || self.pages.making_spare.is_some() {
+            return;
+        }
+        let timer = cx.background_executor().timer(SPARE_DELAY);
+        self.pages.making_spare = Some(cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            let spare = open_for_showing(&this, cx);
+            this.update(cx, |this, _| {
+                this.pages.making_spare = None;
+                if let Ok(spare) = spare {
+                    spare.page.apply(&this.preferences);
+                    this.pages.spare = Some(spare);
+                }
+            })
+            .ok();
         }));
     }
 
@@ -370,6 +441,7 @@ impl Sumi {
             outdated: true,
             loading: false,
             writing: false,
+            painted: false,
             notice: None,
         });
         self.load_page(number, Load::Saved);
@@ -441,7 +513,7 @@ impl Sumi {
 
     /// Moves the keyboard into the page, to scroll it or to write a comment.
     pub fn enter_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(opened) = self.pages.shown() {
+        if let Some(opened) = self.pages.shown().filter(|opened| opened.painted) {
             let focus = opened.page.focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
@@ -457,6 +529,21 @@ impl Sumi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(opened) = self.pages.get(number) else {
+            return;
+        };
+        let painted = opened.painted;
+        if matches!(event, Event::Finished | Event::Failed | Event::Message(_)) {
+            opened.painted = true;
+        }
+        if !painted
+            && opened.painted
+            && self.pages.shown == Some(number)
+            && std::mem::take(&mut self.pages.entering)
+            && self.list_focus.is_focused(window)
+        {
+            self.enter_page(window, cx);
+        }
         let Some(opened) = self.pages.get(number) else {
             return;
         };
@@ -539,6 +626,7 @@ impl Sumi {
         let focused = self.pages.is_focused(window, cx);
         for opened in &self.pages.opened {
             let shown = Some(opened.number) == self.pages.shown;
+            let shown = shown && opened.painted;
             opened.page.sync(shown, shown && focused);
         }
         let shown = self.pages.shown();
@@ -616,8 +704,8 @@ impl Sumi {
                     .border_t_1()
                     .border_color(colors.line)
                     .map(|body| match shown {
-                        Some(opened) => body.child(opened.page.element()),
-                        None => body
+                        Some(opened) if opened.painted => body.child(opened.page.element()),
+                        _ => body
                             .flex()
                             .items_center()
                             .justify_center()

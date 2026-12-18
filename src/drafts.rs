@@ -15,6 +15,9 @@ pub struct Draft {
     /// Written into the issue body, to find out whether the issue was created.
     pub id: Uuid,
     pub text: String,
+    /// Taken out of the text when the todo was written, so `^tomorrow` keeps its meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<jiff::civil::Date>,
     /// An earlier request may have created the issue, so look for it before sending again.
     pub maybe_sent: bool,
     #[serde(skip)]
@@ -22,10 +25,11 @@ pub struct Draft {
 }
 
 impl Draft {
-    pub fn new(text: String) -> Self {
+    pub fn new(text: String, due: Option<jiff::civil::Date>) -> Self {
         Self {
             id: Uuid::new_v4(),
             text,
+            due,
             maybe_sent: false,
             sending: false,
         }
@@ -68,7 +72,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
         assert_eq!(load(&dir), Ok(Vec::new()));
 
-        let drafts = [Draft::new("牛乳を買う".into()), Draft::new("b".into())];
+        let drafts = [
+            Draft::new("牛乳を買う".into(), None),
+            Draft::new("b".into(), None),
+        ];
         save(&dir, &drafts).unwrap();
         save(&dir, &drafts[..1]).unwrap();
         assert_eq!(load(&dir).unwrap(), drafts[..1]);

@@ -844,6 +844,9 @@ impl Sumi {
             Guide::Settings => match self.setting {
                 Setting::Repository => Some(tr!("settings.change")),
                 Setting::Account => (!self.account_actions().is_empty()).then(|| tr!("hint.run")),
+                Setting::Prefetch => {
+                    (!self.preferences.no_prefetch).then(|| tr!("settings.refresh_cache"))
+                }
                 _ => None,
             },
             Guide::Starting | Guide::Checking => None,
