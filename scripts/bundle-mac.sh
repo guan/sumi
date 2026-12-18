@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds target/Sumi.app, and a zip of it for a release.
+# Builds target/Sumi.app, and a zip of it with its checksum for a release.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -44,5 +44,7 @@ codesign --verify --strict "$app"
 zip="target/Sumi-$version-macos-$(uname -m).zip"
 rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
+# Sumi checks a download against this before installing it as an update.
+shasum -a 256 "$zip" | cut -d ' ' -f 1 > "$zip.sha256"
 echo "$app"
 echo "$zip"

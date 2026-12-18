@@ -149,6 +149,14 @@ On Windows, build `target/Sumi-<version>-windows-x64.zip`. This needs Python, an
 
 The exe is not signed, so Windows may warn about a downloaded copy: choose More info, then Run anyway.
 
+Each script also writes the zip's SHA-256 to `<zip>.sha256`. Attach both files to a release.
+
+### Updates
+
+Sumi looks for a new release when it starts, and once a day while it stays open. You can also choose **Check for Updates…** in the Sumi menu on a Mac. When there is one, a dialog offers **Update and Restart**: Sumi downloads the zip for your system, checks it against its `.sha256`, puts it in place of the installed copy, and opens again once changes have been sent. Choose **Later** to be asked again the next time Sumi starts.
+
+This works for `Sumi.app` and for the folder unpacked from the Windows zip. A copy built with Cargo only offers to open the release page. On a Mac, the folder that holds `Sumi.app` must be writable, as `/Applications` is for an administrator. After an update, macOS asks once more whether Sumi may use its login in the keychain.
+
 The icon is drawn by `assets/icon.swift`. `assets/sumi.ico` holds the same drawing for Windows.
 
 ## Website
