@@ -1,4 +1,4 @@
-# Builds target/Sumi-<version>-windows-x64.zip for a release.
+# Builds target/Sumi-<version>-windows-x64.zip and its checksum for a release.
 $ErrorActionPreference = "Stop"
 Set-Location "$PSScriptRoot/.."
 
@@ -16,4 +16,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $zip = "target/Sumi-$version-windows-x64.zip"
 Compress-Archive -Path $folder -DestinationPath $zip -Force
+# Sumi checks a download against this before installing it as an update.
+(Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() | Set-Content -NoNewline -Encoding ascii "$zip.sha256"
 Write-Output $zip

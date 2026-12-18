@@ -32,6 +32,7 @@ gpui_kit::actions!(
     settings,
     [
         OpenSettings,
+        CheckForUpdates,
         NextSetting,
         PreviousSetting,
         NextValue,
@@ -134,6 +135,7 @@ pub fn set_menus(cx: &mut App) {
         Menu::new("Sumi").items([
             MenuItem::action(tr!("menu.settings"), OpenSettings),
             MenuItem::action(tr!("menu.change_repo"), ChangeRepo),
+            MenuItem::action(tr!("menu.check_updates"), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(tr!("menu.quit"), Quit),
         ]),

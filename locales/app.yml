@@ -419,6 +419,9 @@ list.unsent:
 menu.change_repo:
   en: "Change Repository…"
   ja: "リポジトリを変える…"
+menu.check_updates:
+  en: "Check for Updates…"
+  ja: "アップデートを確認…"
 menu.copy:
   en: "Copy"
   ja: "コピー"
@@ -548,3 +551,33 @@ settings.title:
 view.done:
   en: "Done"
   ja: "完了"
+update.check_failed:
+  en: "Could not check for updates: %{reason}"
+  ja: "アップデートを確認できませんでした: %{reason}"
+update.downloading:
+  en: "Downloading Sumi %{version}…"
+  ja: "Sumi %{version} をダウンロード中…"
+update.failed:
+  en: "Could not update Sumi: %{reason}"
+  ja: "Sumiを更新できませんでした: %{reason}"
+update.install:
+  en: "You have %{version}. Sumi will download the new version, put it in place of this one, and open again."
+  ja: "今は %{version} です。新しいSumiをダウンロードして入れ替え、開き直します。"
+update.latest:
+  en: "Sumi %{version} is the latest version."
+  ja: "Sumi %{version} は最新です。"
+update.later:
+  en: "Later"
+  ja: "あとで"
+update.manual:
+  en: "You have %{version}. Get the new version from its release page."
+  ja: "今は %{version} です。リリースのページから新しいSumiを入手してください。"
+update.open_page:
+  en: "Open Release Page"
+  ja: "リリースのページを開く"
+update.restart:
+  en: "Update and Restart"
+  ja: "更新して開き直す"
+update.title:
+  en: "Sumi %{version} is available"
+  ja: "Sumi %{version} があります"

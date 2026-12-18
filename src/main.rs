@@ -25,6 +25,7 @@ mod search;
 mod settings;
 mod storage;
 mod suggest;
+mod update;
 mod web;
 
 use std::{
@@ -40,6 +41,7 @@ use drafts::Draft;
 use github::{Edit, EditError, Issue, LoadError, Repo, SendError, State};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
@@ -56,10 +58,11 @@ use palette::Palette;
 use pending::Pending;
 use search::{EndSearch, SEARCH_CONTEXT, StartSearch};
 use settings::{
-    AccountAction, NextSetting, NextValue, OpenSettings, Preferences, PreviousSetting,
-    PreviousValue, SETTINGS_CONTEXT, SavePreferences, Setting, dp,
+    AccountAction, CheckForUpdates, NextSetting, NextValue, OpenSettings, Preferences,
+    PreviousSetting, PreviousValue, SETTINGS_CONTEXT, SavePreferences, Setting, dp,
 };
 use suggest::{AcceptSuggestion, NextSuggestion, PreviousSuggestion, SUGGESTING_CONTEXT};
+use update::Release;
 use uuid::Uuid;
 use web::{OpenPage, PAGE_CONTEXT, Pages, RefreshPage};
 
@@ -193,6 +196,8 @@ type Repos = Arc<dyn Fn() -> Result<(Vec<Repo>, Source), LoadError> + Send + Syn
 type Apply = Arc<dyn Fn(&str, u64, &Edit) -> Result<(), EditError> + Send + Sync>;
 type Create = Arc<dyn Fn(&str, &Draft) -> Result<Issue, SendError> + Send + Sync>;
 type LabelNames = Arc<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
+type CheckUpdate = Arc<dyn Fn() -> Result<Option<Release>, String> + Send + Sync>;
+type InstallUpdate = Arc<dyn Fn(&update::Download) -> Result<PathBuf, String> + Send + Sync>;
 
 /// Removes what the account could see: the files here, and all that the web views kept.
 type ForgetData = Rc<dyn Fn(Option<Rc<dyn web::Page>>, &mut gpui_kit::App)>;
@@ -217,6 +222,8 @@ struct Backend {
     labels: LabelNames,
     save_preferences: SavePreferences,
     forget_data: ForgetData,
+    check_update: CheckUpdate,
+    install_update: InstallUpdate,
 }
 
 /// Edits made here that a running reload may not know about yet.
@@ -434,6 +441,13 @@ struct Sumi {
     account_action: AccountAction,
     /// Logging in to replace the account in use.
     switching: bool,
+    /// When Sumi last looked for a new release.
+    update_checked: Option<SystemTime>,
+    checking_update: bool,
+    /// The release offered already, not to offer it again each day.
+    offered_update: Option<String>,
+    /// The version being downloaded.
+    updating: Option<String>,
     _subscriptions: [Subscription; 6],
 }
 
@@ -491,6 +505,7 @@ impl Sumi {
             if window.is_window_active() {
                 this.check_again(cx);
                 this.reload_if_old(cx);
+                this.check_update_if_old(window, cx);
             }
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -535,6 +550,10 @@ impl Sumi {
             before_settings: None,
             account_action: AccountAction::default(),
             switching: false,
+            update_checked: None,
+            checking_update: false,
+            offered_update: None,
+            updating: None,
             _subscriptions: [
                 appearance,
                 enter,
@@ -551,7 +570,124 @@ impl Sumi {
         } else {
             this.reload(cx);
         }
+        this.check_update(false, window, cx);
         this
+    }
+
+    fn check_update_if_old(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let recent = self
+            .update_checked
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age < update::CHECK_EVERY);
+        if !recent {
+            self.check_update(false, window, cx);
+        }
+    }
+
+    /// Looks for a new release. Unless `asked`, says nothing when there is none or the check fails.
+    fn check_update(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking_update || self.updating.is_some() {
+            return;
+        }
+        self.checking_update = true;
+        self.update_checked = Some(SystemTime::now());
+        let check = self.backend.check_update.clone();
+        let result = cx.background_executor().spawn(async move { check() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = result.await;
+            this.update_in(cx, |this, window, cx| {
+                this.checking_update = false;
+                match result {
+                    Ok(Some(release)) => {
+                        if asked || this.offered_update.as_ref() != Some(&release.version) {
+                            this.offer_update(release, window, cx);
+                        }
+                    }
+                    Ok(None) if asked => {
+                        let title = tr!("update.latest", version = update::CURRENT);
+                        window
+                            .open_alert_dialog(cx, move |dialog, _, _| dialog.title(title.clone()));
+                    }
+                    Err(error) if asked => {
+                        let error = tr!("update.check_failed", reason = error);
+                        window
+                            .open_alert_dialog(cx, move |dialog, _, _| dialog.title(error.clone()));
+                    }
+                    _ => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn offer_update(&mut self, release: Release, window: &mut Window, cx: &mut Context<Self>) {
+        self.offered_update = Some(release.version.clone());
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let release = release.clone();
+            let this = this.clone();
+            let installable = release.download.is_some();
+            dialog
+                .title(tr!("update.title", version = release.version))
+                .description(if installable {
+                    tr!("update.install", version = update::CURRENT)
+                } else {
+                    tr!("update.manual", version = update::CURRENT)
+                })
+                .confirm()
+                .ok_text(if installable {
+                    tr!("update.restart")
+                } else {
+                    tr!("update.open_page")
+                })
+                .cancel_text(tr!("update.later"))
+                .on_ok(move |_, _, cx| {
+                    match release.download.clone() {
+                        Some(download) => {
+                            let version = release.version.clone();
+                            this.update(cx, |this, cx| this.install_update(version, download, cx))
+                                .ok();
+                        }
+                        None => cx.open_url(&release.page),
+                    }
+                    true
+                })
+        });
+    }
+
+    /// Downloads the release and opens it in place of this copy.
+    fn install_update(
+        &mut self,
+        version: String,
+        download: update::Download,
+        cx: &mut Context<Self>,
+    ) {
+        if self.updating.is_some() {
+            return;
+        }
+        self.updating = Some(version);
+        cx.notify();
+        let install = self.backend.install_update.clone();
+        let result = cx
+            .background_executor()
+            .spawn(async move { install(&download) });
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            this.update(cx, |this, cx| match result {
+                Ok(app) => {
+                    update::relaunch_on_quit(app);
+                    cx.quit();
+                }
+                Err(error) => {
+                    this.updating = None;
+                    this.error = Some(tr!("update.failed", reason = error).into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Starts over with what is saved here for the current repository.
@@ -1797,6 +1933,9 @@ impl Render for Sumi {
             .line_height(dp(20.))
             .on_action(cx.listener(Self::change_repo))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                this.check_update(true, window, cx)
+            }))
             .child(
                 div()
                     .key_context(ADD_CONTEXT)
@@ -1963,6 +2102,14 @@ impl Render for Sumi {
                             .into_iter()
                             .map(|(keys, label)| render_hint(keys, label, colors)),
                     )
+                    .children(self.updating.as_ref().map(|version| {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .justify_end()
+                            .whitespace_nowrap()
+                            .child(tr!("update.downloading", version = version))
+                    }))
                     .children(self.pages.prefetch.progress().map(|(done, total)| {
                         div()
                             .flex_1()
@@ -1982,6 +2129,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            update::tidy();
             let preferences = storage::load_preferences();
             language::apply(preferences.language.as_deref());
             bind_keys(cx);
@@ -2029,11 +2177,14 @@ fn main() {
                     storage::forget_caches();
                     web::forget(page, cx);
                 }),
+                check_update: Arc::new(update::check),
+                install_update: Arc::new(update::install),
             };
             // GPUI gives quit handlers only 200 ms, so block here until changes are sent.
             let pending = backend.pending.clone();
             cx.on_app_quit(move |_| {
                 pending.wait(QUIT_TIMEOUT);
+                update::relaunch_if_asked();
                 async {}
             })
             .detach();
@@ -2131,6 +2282,8 @@ mod tests {
             labels: Arc::new(|_| Ok(vec!["dev".into(), "docs".into()])),
             save_preferences: Arc::new(|_| Ok(())),
             forget_data: Rc::new(|_, _| {}),
+            check_update: Arc::new(|| Ok(None)),
+            install_update: Arc::new(|_| Err("失敗".into())),
         };
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -2618,6 +2771,54 @@ mod tests {
                 draft.due,
                 due::today().checked_add(jiff::ToSpan::days(3)).ok()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_release_is_offered_once_and_enter_installs_it(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (sumi, cx) = open(cx);
+        cx.run_until_parked();
+        let installs = Arc::new(AtomicUsize::new(0));
+        sumi.update(cx, |sumi, _| {
+            sumi.backend.check_update = Arc::new(|| {
+                Ok(Some(Release {
+                    version: "9.0.0".into(),
+                    page: "https://example.com".into(),
+                    download: Some(update::Download {
+                        zip: "https://example.com/zip".into(),
+                        checksum: "https://example.com/sum".into(),
+                    }),
+                }))
+            });
+            let installs = installs.clone();
+            sumi.backend.install_update = Arc::new(move |_| {
+                installs.fetch_add(1, Ordering::SeqCst);
+                Err("失敗".into())
+            });
+        });
+
+        sumi.update_in(cx, |sumi, window, cx| sumi.check_update(false, window, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        // Later: the automatic check does not ask again for the same version.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        sumi.update_in(cx, |sumi, window, cx| sumi.check_update(false, window, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        // Asking from the menu does, and enter installs it.
+        cx.dispatch_action(CheckForUpdates);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.updating, None);
+            assert!(sumi.error.as_ref().unwrap().contains("失敗"));
         });
     }
 

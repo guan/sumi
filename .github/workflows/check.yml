@@ -52,5 +52,6 @@ jobs:
           name: windows
           path: |
             target/*.zip
+            target/*.zip.sha256
             guide-*.png
           if-no-files-found: error
