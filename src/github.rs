@@ -6,10 +6,12 @@ use serde::{Deserialize, Serialize};
 use ureq::{Agent, RequestBuilder, config::RedirectAuthHeaders};
 
 use crate::{
-    INBOX_LABEL,
+    INBOX_LABEL, PRIORITY_LABEL,
     auth::{self, AuthError, Source},
     drafts::Draft,
+    due,
 };
+use jiff::civil::Date;
 
 const PER_PAGE: usize = 100;
 const API: &str = "https://api.github.com";
@@ -24,6 +26,9 @@ pub struct Issue {
     #[serde(default)]
     pub updated_at: Option<String>,
     pub labels: Vec<Label>,
+    /// Values of issue fields, such as the due date.
+    #[serde(default)]
+    pub issue_field_values: Vec<FieldValue>,
     /// Not cached: it is only compared with drafts, right after fetching.
     #[serde(skip_serializing)]
     body: Option<String>,
@@ -39,6 +44,14 @@ pub enum State {
     Closed,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct FieldValue {
+    pub issue_field_name: String,
+    #[serde(default)]
+    pub data_type: String,
+    pub value: serde_json::Value,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Label {
     pub name: String,
@@ -50,6 +63,10 @@ pub enum Edit {
     State(State),
     /// Whether the issue has the inbox label.
     Inbox(bool),
+    /// Whether the issue has the high priority label.
+    Priority(bool),
+    /// The due date, or none to clear it.
+    Due(Option<Date>),
     /// `from` is the title when editing started, to notice edits made elsewhere.
     Title {
         from: String,
@@ -115,11 +132,28 @@ impl From<String> for EditError {
 }
 
 impl Issue {
-    pub fn set_inbox(&mut self, inbox: bool) {
-        self.labels.retain(|label| label.name != INBOX_LABEL);
-        if inbox {
-            self.labels.push(Label {
-                name: INBOX_LABEL.into(),
+    pub fn set_label(&mut self, name: &str, on: bool) {
+        self.labels.retain(|label| label.name != name);
+        if on {
+            self.labels.push(Label { name: name.into() });
+        }
+    }
+
+    pub fn due(&self) -> Option<Date> {
+        self.issue_field_values
+            .iter()
+            .find(|value| value.issue_field_name == due::FIELD && value.data_type == "date")
+            .and_then(|value| value.value.as_str()?.parse().ok())
+    }
+
+    pub fn set_due(&mut self, due: Option<Date>) {
+        self.issue_field_values
+            .retain(|value| value.issue_field_name != due::FIELD);
+        if let Some(due) = due {
+            self.issue_field_values.push(FieldValue {
+                issue_field_name: due::FIELD.into(),
+                data_type: "date".into(),
+                value: due.to_string().into(),
             });
         }
     }
@@ -281,8 +315,10 @@ pub fn edit(repo: &str, number: u64, edit: &Edit) -> Result<(), EditError> {
     let (token, _) = auth::token().map_err(String::from)?;
     match edit {
         Edit::State(state) => patch_state(API, &token, repo, number, *state)?,
-        Edit::Inbox(inbox) => set_inbox(API, &token, repo, number, *inbox)?,
+        Edit::Inbox(inbox) => set_label(API, &token, repo, number, INBOX_LABEL, *inbox)?,
+        Edit::Priority(on) => set_label(API, &token, repo, number, PRIORITY_LABEL, *on)?,
         Edit::Title { from, to } => patch_title(API, &token, repo, number, from, to)?,
+        Edit::Due(date) => set_due(&agent(), API, &token, repo, number, *date)?,
     }
     Ok(())
 }
@@ -321,20 +357,25 @@ fn patch_title(
     Ok(())
 }
 
-/// Adds or removes the inbox label alone, without replacing the others.
-fn set_inbox(api: &str, token: &str, repo: &str, number: u64, inbox: bool) -> Result<(), String> {
+/// Adds or removes one label, without replacing the others. GitHub creates a missing label.
+fn set_label(
+    api: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+    name: &str,
+    on: bool,
+) -> Result<(), String> {
     #[derive(Serialize)]
-    struct Body {
-        labels: [&'static str; 1],
+    struct Body<'a> {
+        labels: [&'a str; 1],
     }
     let agent = agent();
     let url = format!("{api}/repos/{repo}/issues/{number}/labels");
-    let result = if inbox {
-        with_headers(agent.post(&url), token).send_json(Body {
-            labels: [INBOX_LABEL],
-        })
+    let result = if on {
+        with_headers(agent.post(&url), token).send_json(Body { labels: [name] })
     } else {
-        with_headers(agent.delete(format!("{url}/{INBOX_LABEL}")), token).call()
+        with_headers(agent.delete(format!("{url}/{}", encode(name))), token).call()
     };
     let labels: Vec<Label> = match result {
         Ok(mut response) => response
@@ -342,14 +383,26 @@ fn set_inbox(api: &str, token: &str, repo: &str, number: u64, inbox: bool) -> Re
             .read_json()
             .map_err(|error| describe(&error, repo))?,
         // Also returned when the label is already gone, so look at what is there now.
-        Err(ureq::Error::StatusCode(404)) if !inbox => get(&agent, &url, token, repo)?,
+        Err(ureq::Error::StatusCode(404)) if !on => get(&agent, &url, token, repo)?,
         Err(error) => return Err(describe(&error, repo)),
     };
-    if labels.iter().any(|label| label.name == INBOX_LABEL) == inbox {
+    if labels.iter().any(|label| label.name == name) == on {
         Ok(())
     } else {
         Err(tr!("error.unconfirmed"))
     }
+}
+
+/// For a label name in a path. Names may hold spaces, `/` and any other character.
+fn encode(name: &str) -> String {
+    name.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 fn patch_state(
@@ -415,6 +468,8 @@ fn create_with(api: &str, token: &str, repo: &str, draft: &Draft) -> Result<Issu
         title: &'a str,
         body: String,
         labels: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        issue_field_values: Vec<NewValue>,
     }
     let agent = agent();
     if draft.maybe_sent {
@@ -428,13 +483,19 @@ fn create_with(api: &str, token: &str, repo: &str, draft: &Draft) -> Result<Issu
     if !labels.iter().any(|label| label == INBOX_LABEL) {
         labels.push(INBOX_LABEL.into());
     }
+    let mut issue_field_values = Vec::new();
+    if let Some(due) = draft.due {
+        let field_id = due_field(&agent, api, token, repo).map_err(SendError::not_sent)?;
+        issue_field_values.push(NewValue::new(field_id, due));
+    }
 
     let request = agent.post(format!("{api}/repos/{repo}/issues"));
-    let result = with_headers(request, token)
+    let result = with_fields_headers(request, token)
         .send_json(Body {
             title: &title,
             body: draft.marker(),
             labels,
+            issue_field_values,
         })
         .and_then(|mut response| response.body_mut().read_json::<Issue>());
     match result {
@@ -461,6 +522,175 @@ fn find(
     let issues = fetch_page(agent, api, token, repo, "state=all&sort=created", 1)
         .map_err(|error| describe(&error, repo))?;
     Ok(issues.into_iter().find(|issue| issue.is_from(draft)))
+}
+
+#[derive(Serialize)]
+struct NewValue {
+    field_id: u64,
+    value: String,
+}
+
+impl NewValue {
+    fn new(field_id: u64, due: Date) -> Self {
+        Self {
+            field_id,
+            value: due.to_string(),
+        }
+    }
+}
+
+/// Sets or clears the due date of one issue, leaving its other fields alone.
+fn set_due(
+    agent: &Agent,
+    api: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+    due: Option<Date>,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Body {
+        issue_field_values: [NewValue; 1],
+    }
+    let field_id = due_field(agent, api, token, repo)?;
+    let url = format!("{api}/repos/{repo}/issues/{number}/issue-field-values");
+    let result = match due {
+        Some(due) => with_fields_headers(agent.post(&url), token)
+            .send_json(Body {
+                issue_field_values: [NewValue::new(field_id, due)],
+            })
+            .map(drop),
+        None => with_fields_headers(agent.delete(format!("{url}/{field_id}")), token)
+            .call()
+            .map(drop),
+    };
+    match result {
+        // Returned when there is no date to clear.
+        Ok(()) | Err(ureq::Error::StatusCode(404)) if due.is_none() => Ok(()),
+        Ok(()) => Ok(()),
+        Err(error) => Err(describe(&error, repo)),
+    }
+}
+
+/// Field ids by repository owner, since they do not change.
+static FIELD_IDS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The id of the due date field of the repository's owner. Creates the field on the user's own
+/// account the first time. An organization's fields are left to its owners.
+fn due_field(agent: &Agent, api: &str, token: &str, repo: &str) -> Result<u64, String> {
+    // With the API too, so tests against different servers do not share ids.
+    let owner = format!("{api} {}", repo.split('/').next().unwrap_or_default()).to_lowercase();
+    let known = |ids: &Vec<(String, u64)>| ids.iter().find(|(o, _)| *o == owner).map(|(_, id)| *id);
+    if let Some(id) = FIELD_IDS.lock().ok().as_ref().and_then(|ids| known(ids)) {
+        return Ok(id);
+    }
+    let id = match find_due_field(agent, api, token, repo)? {
+        (Some(id), _) => id,
+        (None, true) => create_due_field(agent, api, token, repo)?,
+        (None, false) => {
+            let owner = repo.split('/').next().unwrap_or_default();
+            return Err(tr!("error.no_due_field", owner = owner, field = due::FIELD));
+        }
+    };
+    if let Ok(mut ids) = FIELD_IDS.lock() {
+        ids.push((owner, id));
+    }
+    Ok(id)
+}
+
+/// The field's id if there is one, and whether the repository belongs to the user.
+fn find_due_field(
+    agent: &Agent,
+    api: &str,
+    token: &str,
+    repo: &str,
+) -> Result<(Option<u64>, bool), String> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Option<Data>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Data {
+        viewer: Viewer,
+        repository: Option<Repository>,
+    }
+    #[derive(Deserialize)]
+    struct Viewer {
+        login: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Repository {
+        owner: Viewer,
+        issue_fields: Option<Fields>,
+    }
+    #[derive(Deserialize)]
+    struct Fields {
+        nodes: Vec<Option<Field>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Field {
+        #[serde(rename = "__typename")]
+        kind: String,
+        name: Option<String>,
+        full_database_id: Option<String>,
+    }
+    const QUERY: &str = "query($owner: String!, $name: String!) { viewer { login } \
+        repository(owner: $owner, name: $name) { owner { login } issueFields(first: 50) { \
+        nodes { __typename ... on IssueFieldDate { name fullDatabaseId } } } } }";
+    let (owner, name) = repo.split_once('/').unwrap_or_default();
+    let body = serde_json::json!({"query": QUERY, "variables": {"owner": owner, "name": name}});
+    let response: Response = with_headers(agent.post(format!("{api}/graphql")), token)
+        .send_json(body)
+        .and_then(|mut response| response.body_mut().read_json())
+        .map_err(|error| describe(&error, repo))?;
+    let Some(Data {
+        viewer,
+        repository: Some(repository),
+    }) = response.data
+    else {
+        return Err(tr!("error.no_due_field_access", repo = repo));
+    };
+    let id = repository
+        .issue_fields
+        .into_iter()
+        .flat_map(|fields| fields.nodes)
+        .flatten()
+        .find(|field| field.kind == "IssueFieldDate" && field.name.as_deref() == Some(due::FIELD))
+        .and_then(|field| field.full_database_id?.parse().ok());
+    Ok((
+        id,
+        repository.owner.login.eq_ignore_ascii_case(&viewer.login),
+    ))
+}
+
+fn create_due_field(agent: &Agent, api: &str, token: &str, repo: &str) -> Result<u64, String> {
+    #[derive(Deserialize)]
+    struct Created {
+        id: u64,
+    }
+    let body = serde_json::json!({
+        "name": due::FIELD,
+        "data_type": "date",
+        "description": "When the issue should be done",
+    });
+    with_fields_headers(agent.post(format!("{api}/user/issue-fields")), token)
+        .send_json(body)
+        .and_then(|mut response| response.body_mut().read_json::<Created>())
+        .map(|created| created.id)
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(403) => tr!("error.due_field_refused"),
+            error => describe(&error, repo),
+        })
+}
+
+/// The names of the labels in the repository, to offer while typing.
+pub fn label_names(repo: &str) -> Result<Vec<String>, String> {
+    let (token, _) = auth::token().map_err(String::from)?;
+    let labels = fetch_labels(&agent(), API, &token, repo)?;
+    Ok(labels.into_iter().map(|label| label.name).collect())
 }
 
 fn fetch_labels(agent: &Agent, api: &str, token: &str, repo: &str) -> Result<Vec<Label>, String> {
@@ -511,11 +741,20 @@ pub fn agent() -> Agent {
 }
 
 fn with_headers<B>(request: RequestBuilder<B>, token: &str) -> RequestBuilder<B> {
+    with_version(request, token, "2022-11-28")
+}
+
+/// Issue fields need a newer version of the API than the rest.
+fn with_fields_headers<B>(request: RequestBuilder<B>, token: &str) -> RequestBuilder<B> {
+    with_version(request, token, "2026-03-10")
+}
+
+fn with_version<B>(request: RequestBuilder<B>, token: &str, version: &str) -> RequestBuilder<B> {
     request
         .header("Accept", "application/vnd.github+json")
         .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", "sumi")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("X-GitHub-Api-Version", version)
 }
 
 /// Drops PRs, and issues repeated across pages because of changes made while fetching.
@@ -693,9 +932,104 @@ pub mod tests {
         .to_string()
     }
 
+    fn fields(owner: &str, field: bool) -> String {
+        let nodes = if field {
+            r#"[{"__typename": "IssueFieldSingleSelect"},
+                {"__typename": "IssueFieldDate", "name": "Start date", "fullDatabaseId": "11"},
+                {"__typename": "IssueFieldDate", "name": "Target date", "fullDatabaseId": "12"}]"#
+        } else {
+            "[]"
+        };
+        format!(
+            r#"{{"data": {{"viewer": {{"login": "me"}}, "repository": {{
+                "owner": {{"login": "{owner}"}}, "issueFields": {{"nodes": {nodes}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn create_sends_the_due_date_with_the_issue() {
+        let mut draft = Draft::new("本を返す".into(), Some(jiff::civil::date(2026, 12, 25)));
+        draft.maybe_sent = false;
+        let (api, server) = serve(&[
+            ("200 OK", LABELS.into()),
+            ("200 OK", fields("me", true)),
+            ("201 Created", created(&draft)),
+        ]);
+
+        create_with(&api, "t", "me/r", &draft).unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("POST /graphql HTTP/1.1"));
+        assert!(requests[2].contains("2026-03-10"));
+        assert_eq!(
+            sent_json(&requests[2])["issue_field_values"],
+            serde_json::json!([{"field_id": 12, "value": "2026-12-25"}])
+        );
+    }
+
+    #[test]
+    fn due_dates_are_set_and_cleared_alone() {
+        let due = Some(jiff::civil::date(2027, 1, 5));
+        let (api, server) = serve(&[
+            ("200 OK", fields("me", true)),
+            ("200 OK", "[]".into()),
+            ("204 No Content", String::new()),
+            ("404 Not Found", "{}".into()),
+        ]);
+        let agent = agent();
+        assert_eq!(set_due(&agent, &api, "t", "me/r", 7, due), Ok(()));
+        assert_eq!(set_due(&agent, &api, "t", "me/r", 7, None), Ok(()));
+        // Already gone.
+        assert_eq!(set_due(&agent, &api, "t", "me/r", 7, None), Ok(()));
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("POST /repos/me/r/issues/7/issue-field-values HTTP"));
+        assert_eq!(
+            sent_json(&requests[1]),
+            serde_json::json!({"issue_field_values": [{"field_id": 12, "value": "2027-01-05"}]})
+        );
+        assert!(requests[2].starts_with("DELETE /repos/me/r/issues/7/issue-field-values/12 "));
+    }
+
+    #[test]
+    fn the_field_is_made_on_the_users_account_only() {
+        let (api, server) = serve(&[
+            ("200 OK", fields("me", false)),
+            ("200 OK", r#"{"id": 31, "name": "Target date"}"#.into()),
+            ("200 OK", fields("team", false)),
+        ]);
+        let agent = agent();
+        assert_eq!(due_field(&agent, &api, "t", "me/r"), Ok(31));
+        // Known from then on, without asking again.
+        assert_eq!(due_field(&agent, &api, "t", "Me/other"), Ok(31));
+        let error = due_field(&agent, &api, "t", "team/r").unwrap_err();
+        assert!(
+            error.contains("team") && error.contains("Target date"),
+            "{error}"
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("POST /user/issue-fields HTTP/1.1"));
+        assert_eq!(sent_json(&requests[1])["data_type"], "date");
+    }
+
+    #[test]
+    fn due_dates_are_read_from_the_issue_fields() {
+        let issue: Issue = serde_json::from_str(
+            r#"{"number": 1, "title": "a", "state": "open", "labels": [],
+                "issue_field_values": [
+                    {"issue_field_name": "Priority", "data_type": "single_select", "value": "P1"},
+                    {"issue_field_name": "Target date", "data_type": "date", "value": "2026-12-20",
+                     "issue_field_id": 12, "node_id": "x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(issue.due(), Some(jiff::civil::date(2026, 12, 20)));
+        let mut issue = issue;
+        issue.set_due(None);
+        assert_eq!(issue.due(), None);
+        assert_eq!(issue.issue_field_values.len(), 1);
+    }
+
     #[test]
     fn create_sends_title_labels_and_marker() {
-        let draft = Draft::new("直す #Dev #unknown".into());
+        let draft = Draft::new("直す #Dev #unknown".into(), None);
         let (api, server) = serve(&[("200 OK", LABELS.into()), ("201 Created", created(&draft))]);
 
         let issue = create_with(&api, "t", "o/r", &draft).unwrap();
@@ -712,7 +1046,7 @@ pub mod tests {
 
     #[test]
     fn lost_response_is_looked_up_instead_of_sent_again() {
-        let draft = Draft::new("a".into());
+        let draft = Draft::new("a".into(), None);
         let (api, server) = serve(&[
             ("200 OK", LABELS.into()),
             ("", String::new()),
@@ -725,7 +1059,7 @@ pub mod tests {
 
     #[test]
     fn only_unclear_failures_count_as_maybe_sent() {
-        let draft = Draft::new("a".into());
+        let draft = Draft::new("a".into(), None);
         let (api, server) = serve(&[
             ("200 OK", LABELS.into()),
             ("502 Bad Gateway", "{}".into()),
@@ -746,7 +1080,7 @@ pub mod tests {
 
     #[test]
     fn resending_first_checks_for_the_issue() {
-        let mut draft = Draft::new("a".into());
+        let mut draft = Draft::new("a".into(), None);
         draft.maybe_sent = true;
         let (api, server) = serve(&[("200 OK", format!("[{}]", created(&draft)))]);
         assert_eq!(create_with(&api, "t", "o/r", &draft).unwrap().number, 9);
@@ -772,16 +1106,22 @@ pub mod tests {
     }
 
     #[test]
-    fn set_inbox_touches_only_that_label() {
+    fn label_names_are_encoded_for_the_path() {
+        assert_eq!(encode("good first/issue"), "good%20first%2Fissue");
+        assert_eq!(encode("優先"), "%E5%84%AA%E5%85%88");
+    }
+
+    #[test]
+    fn set_label_touches_only_that_label() {
         let both = r#"[{"name": "dev"}, {"name": "inbox"}]"#;
         let (api, server) = serve(&[("200 OK", both.into())]);
-        assert_eq!(set_inbox(&api, "t", "o/r", 7, true), Ok(()));
+        assert_eq!(set_label(&api, "t", "o/r", 7, INBOX_LABEL, true), Ok(()));
         let request = &server.join().unwrap()[0];
         assert!(request.starts_with("POST /repos/o/r/issues/7/labels HTTP/1.1"));
         assert_eq!(sent_json(request), serde_json::json!({"labels": ["inbox"]}));
 
         let (api, server) = serve(&[("200 OK", r#"[{"name": "dev"}]"#.into())]);
-        assert_eq!(set_inbox(&api, "t", "o/r", 7, false), Ok(()));
+        assert_eq!(set_label(&api, "t", "o/r", 7, INBOX_LABEL, false), Ok(()));
         let request = &server.join().unwrap()[0];
         assert!(request.starts_with("DELETE /repos/o/r/issues/7/labels/inbox HTTP/1.1"));
     }
@@ -790,7 +1130,7 @@ pub mod tests {
     fn removing_a_label_that_is_already_gone_succeeds() {
         for (labels, expected) in [("[]", true), (r#"[{"name": "inbox"}]"#, false)] {
             let (api, server) = serve(&[("404 Not Found", "{}".into()), ("200 OK", labels.into())]);
-            let result = set_inbox(&api, "t", "o/r", 7, false);
+            let result = set_label(&api, "t", "o/r", 7, INBOX_LABEL, false);
             assert_eq!(result.is_ok(), expected);
             server.join().unwrap();
         }

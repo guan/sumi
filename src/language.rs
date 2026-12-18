@@ -51,6 +51,9 @@ mod tests {
         let sources = [
             include_str!("auth.rs"),
             include_str!("drafts.rs"),
+            include_str!("due.rs"),
+            include_str!("search.rs"),
+            include_str!("suggest.rs"),
             include_str!("github.rs"),
             include_str!("guide.rs"),
             include_str!("main.rs"),

@@ -7566,6 +7566,7 @@ dependencies = [
  "dirs 6.0.0",
  "embed-resource",
  "gpui-kit",
+ "jiff 1.1.1",
  "keyring",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",

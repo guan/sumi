@@ -15,13 +15,16 @@ macro_rules! tr {
 
 mod auth;
 mod drafts;
+mod due;
 mod github;
 mod guide;
 mod language;
 mod palette;
 mod pending;
+mod search;
 mod settings;
 mod storage;
+mod suggest;
 mod web;
 
 use std::{
@@ -48,12 +51,15 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative, size,
 };
 use guide::{Back, CHOOSE_CONTEXT, GUIDE_CONTEXT, Guide, Login, NextRepo, PreviousRepo, Proceed};
+use jiff::civil::Date;
 use palette::Palette;
 use pending::Pending;
+use search::{EndSearch, SEARCH_CONTEXT, StartSearch};
 use settings::{
     AccountAction, NextSetting, NextValue, OpenSettings, Preferences, PreviousSetting,
     PreviousValue, SETTINGS_CONTEXT, SavePreferences, Setting, dp,
 };
+use suggest::{AcceptSuggestion, NextSuggestion, PreviousSuggestion, SUGGESTING_CONTEXT};
 use uuid::Uuid;
 use web::{OpenPage, PAGE_CONTEXT, Pages, RefreshPage};
 
@@ -70,6 +76,8 @@ gpui_kit::actions!(
     [
         ToggleDone,
         ToggleInbox,
+        TogglePriority,
+        EditDue,
         Enter,
         EditSelected,
         CancelEdit,
@@ -92,6 +100,10 @@ fn bind_keys(cx: &mut App) {
     let input = Some(input.as_str());
     let choosing = format!("{CHOOSE_CONTEXT} > Input");
     let choosing = Some(choosing.as_str());
+    let search = format!("{SEARCH_CONTEXT} > Input");
+    let search = Some(search.as_str());
+    let suggesting = format!("{SUGGESTING_CONTEXT} > Input");
+    let suggesting = Some(suggesting.as_str());
     cx.bind_keys([
         KeyBinding::new("j", SelectNext, list),
         KeyBinding::new("down", SelectNext, list),
@@ -99,6 +111,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, list),
         KeyBinding::new("x", ToggleDone, list),
         KeyBinding::new("m", ToggleInbox, list),
+        KeyBinding::new("p", TogglePriority, list),
+        KeyBinding::new("d", EditDue, list),
+        KeyBinding::new("/", StartSearch, list),
+        KeyBinding::new("escape", EndSearch, list),
         KeyBinding::new("enter", Enter, list),
         KeyBinding::new("e", EditSelected, list),
         KeyBinding::new("o", OpenInBrowser, list),
@@ -124,6 +140,14 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(REFRESH_KEY, RefreshPage, Some(PAGE_CONTEXT)),
         KeyBinding::new("escape", FocusList, input),
         KeyBinding::new("down", FocusList, input),
+        KeyBinding::new("escape", EndSearch, search),
+        KeyBinding::new("enter", FocusList, search),
+        KeyBinding::new("down", FocusList, search),
+        // After the bindings of the input, so that these win while labels are offered.
+        KeyBinding::new("tab", AcceptSuggestion, suggesting),
+        KeyBinding::new("enter", AcceptSuggestion, suggesting),
+        KeyBinding::new("down", NextSuggestion, suggesting),
+        KeyBinding::new("up", PreviousSuggestion, suggesting),
     ]);
 }
 
@@ -168,6 +192,7 @@ type Remember = Arc<dyn Fn(&str) -> Result<(), String>>;
 type Repos = Arc<dyn Fn() -> Result<(Vec<Repo>, Source), LoadError> + Send + Sync>;
 type Apply = Arc<dyn Fn(&str, u64, &Edit) -> Result<(), EditError> + Send + Sync>;
 type Create = Arc<dyn Fn(&str, &Draft) -> Result<Issue, SendError> + Send + Sync>;
+type LabelNames = Arc<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
 
 /// Removes what the account could see: the files here, and all that the web views kept.
 type ForgetData = Rc<dyn Fn(Option<Rc<dyn web::Page>>, &mut gpui_kit::App)>;
@@ -189,6 +214,7 @@ struct Backend {
     login: Login,
     pending: Pending,
     open_page: OpenPage,
+    labels: LabelNames,
     save_preferences: SavePreferences,
     forget_data: ForgetData,
 }
@@ -198,10 +224,22 @@ struct Backend {
 struct Change {
     state: Option<State>,
     inbox: Option<bool>,
+    priority: Option<bool>,
+    due: Option<Option<Date>>,
     title: Option<String>,
     sending: bool,
     /// The seal is showing, and the row has not moved to the done view yet.
     sealing: bool,
+}
+
+/// Where the keys go, for the hints at the bottom.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    List,
+    Page,
+    Input,
+    Suggesting,
+    Search,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +291,7 @@ struct Row {
     title: SharedString,
     labels: SharedString,
     priority: bool,
+    due: Option<Date>,
     mark: Mark,
 }
 
@@ -272,6 +311,7 @@ impl Row {
             title: issue.title.clone().into(),
             labels: labels.join("  ").into(),
             priority: priority && issue.state == State::Open,
+            due: issue.due().filter(|_| issue.state == State::Open),
             mark: match issue.state {
                 State::Closed => Mark::Done,
                 State::Open => Mark::Todo { priority },
@@ -286,12 +326,22 @@ fn apply_edit(issues: &mut Vec<Issue>, number: u64, edit: &Edit) {
         Edit::State(state) => move_to_state(issues, number, *state),
         Edit::Inbox(inbox) => {
             if let Some(issue) = issue {
-                issue.set_inbox(*inbox);
+                issue.set_label(INBOX_LABEL, *inbox);
+            }
+        }
+        Edit::Priority(on) => {
+            if let Some(issue) = issue {
+                issue.set_label(PRIORITY_LABEL, *on);
             }
         }
         Edit::Title { to, .. } => {
             if let Some(issue) = issue {
                 issue.title = to.clone();
+            }
+        }
+        Edit::Due(due) => {
+            if let Some(issue) = issue {
+                issue.set_due(*due);
             }
         }
     }
@@ -318,8 +368,10 @@ fn move_to_state(issues: &mut Vec<Issue>, number: u64, state: State) {
 /// The title being edited in place.
 struct Editing {
     number: u64,
-    /// The title when editing started.
+    /// The title when editing started, or the due date as `due::short` writes it.
     original: String,
+    /// The due date is being edited, not the title.
+    due: bool,
 }
 
 struct Sumi {
@@ -356,6 +408,15 @@ struct Sumi {
     repos_source: Option<Source>,
     repos_scroll: ScrollHandle,
     repo_input: Entity<InputState>,
+    search: Entity<InputState>,
+    /// The search is open, even if nothing is typed yet.
+    searching: bool,
+    /// What is typed in the search, trimmed. Kept here for code that cannot read the input.
+    query_cache: String,
+    /// Labels in the repository, from GitHub.
+    labels: Vec<String>,
+    /// The highlighted label among those offered.
+    suggestion: usize,
     /// The highlighted row while choosing a repository.
     choice: usize,
     /// Counts repositories opened, to drop what was loaded for an earlier one.
@@ -373,7 +434,7 @@ struct Sumi {
     account_action: AccountAction,
     /// Logging in to replace the account in use.
     switching: bool,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 6],
 }
 
 impl Sumi {
@@ -393,13 +454,30 @@ impl Sumi {
         let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => this.add(window, cx),
             InputEvent::Focus => this.commit_title(window, cx),
+            InputEvent::Change => {
+                this.suggestion = 0;
+                cx.notify();
+            }
             _ => {}
+        });
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("search.placeholder")));
+        let searched = cx.subscribe(&search, |this, search, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = search.read(cx).value().trim().to_string();
+                this.query_cache = query;
+                this.selected[this.view as usize] = 0;
+                cx.notify();
+            }
         });
         let title_input = cx.new(|cx| InputState::new(window, cx));
         let title_enter = cx.subscribe_in(&title_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.commit_title(window, cx);
-                window.focus(&this.list_focus, cx);
+                // A due date that could not be read stays in the input, to be fixed.
+                if this.editing.is_none() {
+                    window.focus(&this.list_focus, cx);
+                }
             }
         });
         let repo_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("choose.filter")));
@@ -443,6 +521,11 @@ impl Sumi {
             repos_source: None,
             repos_scroll: ScrollHandle::new(),
             repo_input,
+            search,
+            searching: false,
+            query_cache: String::new(),
+            labels: Vec::new(),
+            suggestion: 0,
             choice: 0,
             opened: 0,
             login_task: None,
@@ -452,7 +535,14 @@ impl Sumi {
             before_settings: None,
             account_action: AccountAction::default(),
             switching: false,
-            _subscriptions: [appearance, enter, title_enter, activation, repo_enter],
+            _subscriptions: [
+                appearance,
+                enter,
+                title_enter,
+                activation,
+                repo_enter,
+                searched,
+            ],
         };
         this.open_repo();
         if this.preferences.logged_out {
@@ -484,6 +574,7 @@ impl Sumi {
         self.selected = [0; 3];
         self.loading = false;
         self.loaded_at = None;
+        self.labels.clear();
         self.opened += 1;
     }
 
@@ -540,6 +631,7 @@ impl Sumi {
                         this.save_cache();
                         this.loaded_at = Some(SystemTime::now());
                         this.pages.check = true;
+                        this.load_labels(cx);
                     }
                     Err(error) => this.cannot_load(error),
                 }
@@ -547,6 +639,25 @@ impl Sumi {
                 this.changes
                     .retain(|_, change| change.sending || change.sealing);
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Failures only mean fewer labels to offer.
+    fn load_labels(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.backend.repo.clone() else {
+            return;
+        };
+        let (opened, labels) = (self.opened, self.backend.labels.clone());
+        let result = cx.background_executor().spawn(async move { labels(&repo) });
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            this.update(cx, |this, _| {
+                if let (Ok(labels), true) = (result, this.opened == opened) {
+                    this.labels = labels;
+                }
             })
             .ok();
         })
@@ -626,6 +737,12 @@ impl Sumi {
             }
             if let Some(inbox) = change.inbox {
                 apply_edit(&mut issues, number, &Edit::Inbox(inbox));
+            }
+            if let Some(on) = change.priority {
+                apply_edit(&mut issues, number, &Edit::Priority(on));
+            }
+            if let Some(due) = change.due {
+                apply_edit(&mut issues, number, &Edit::Due(due));
             }
             if let Some(to) = change.title.clone() {
                 let from = String::new();
@@ -749,6 +866,32 @@ impl Sumi {
         );
     }
 
+    fn toggle_priority_selected(
+        &mut self,
+        _: &TogglePriority,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(issue) = self.selected_issue().filter(|i| i.state == State::Open) else {
+            return;
+        };
+        let on = issue.has_label(PRIORITY_LABEL);
+        let name = if on {
+            "error.unprioritize"
+        } else {
+            "error.prioritize"
+        };
+        let number = issue.number;
+        self.apply(
+            number,
+            Edit::Priority(!on),
+            Edit::Priority(on),
+            name,
+            window,
+            cx,
+        );
+    }
+
     /// Changes the screen first and sends right away. Puts it back with `undo` if that fails.
     fn apply(
         &mut self,
@@ -771,6 +914,8 @@ impl Sumi {
         match &edit {
             Edit::State(state) => change.state = Some(*state),
             Edit::Inbox(inbox) => change.inbox = Some(*inbox),
+            Edit::Priority(on) => change.priority = Some(*on),
+            Edit::Due(due) => change.due = Some(*due),
             Edit::Title { to, .. } => change.title = Some(to.clone()),
         }
         self.error = None;
@@ -805,6 +950,8 @@ impl Sumi {
                         match &edit {
                             Edit::State(_) => change.state = None,
                             Edit::Inbox(_) => change.inbox = None,
+                            Edit::Priority(_) => change.priority = None,
+                            Edit::Due(_) => change.due = None,
                             Edit::Title { .. } => change.title = None,
                         }
                     }
@@ -866,7 +1013,14 @@ impl Sumi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editing = Some(Editing { number, original });
+        self.editing = Some(Editing {
+            number,
+            original,
+            due: false,
+        });
+        self.title_input.update(cx, |input, cx| {
+            input.set_placeholder("", window, cx);
+        });
         self.title_input.update(cx, |input, cx| {
             let end = text.len();
             input.set_value(text, window, cx);
@@ -877,6 +1031,80 @@ impl Sumi {
     }
 
     /// Gives back what was typed, unless the user has moved on to something else.
+    fn edit_due_selected(&mut self, _: &EditDue, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(issue) = self.selected_issue().filter(|i| i.state == State::Open) else {
+            return;
+        };
+        let busy = |change: &Change| change.sending || change.sealing;
+        if self.changes.get(&issue.number).is_some_and(busy) {
+            return;
+        }
+        let number = issue.number;
+        let text = issue
+            .due()
+            .map(|due| due::short(due, due::today()))
+            .unwrap_or_default();
+        self.editing = Some(Editing {
+            number,
+            original: text.clone(),
+            due: true,
+        });
+        self.title_input.update(cx, |input, cx| {
+            input.set_placeholder(tr!("due.placeholder"), window, cx);
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(0..end, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Sends the due date being edited. A blank one clears it; one that cannot be read is kept
+    /// in the input, to be fixed.
+    fn commit_due(
+        &mut self,
+        number: u64,
+        original: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.title_input.read(cx).value().trim().to_string();
+        if text == original {
+            return;
+        }
+        let today = due::today();
+        let to = if text.is_empty() {
+            None
+        } else {
+            match due::parse(text.trim_start_matches('^'), today) {
+                Some(due) => Some(due),
+                None => {
+                    self.error = Some(tr!("error.bad_due", text = text).into());
+                    self.editing = Some(Editing {
+                        number,
+                        original,
+                        due: true,
+                    });
+                    return;
+                }
+            }
+        };
+        let Some(issue) = self.issues.iter().flatten().find(|i| i.number == number) else {
+            return;
+        };
+        let from = issue.due();
+        if from != to {
+            self.apply(
+                number,
+                Edit::Due(to),
+                Edit::Due(from),
+                "error.set_due",
+                window,
+                cx,
+            );
+        }
+    }
+
     fn reopen_title(
         &mut self,
         number: u64,
@@ -893,10 +1121,18 @@ impl Sumi {
 
     /// Saves the title being edited. Blank or unchanged titles are not sent.
     fn commit_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Editing { number, original }) = self.editing.take() else {
+        let Some(Editing {
+            number,
+            original,
+            due,
+        }) = self.editing.take()
+        else {
             return;
         };
         cx.notify();
+        if due {
+            return self.commit_due(number, original, window, cx);
+        }
         let to = self.title_input.read(cx).value().trim().to_string();
         if to.is_empty() || to == original {
             return;
@@ -942,7 +1178,16 @@ impl Sumi {
         }
     }
 
+    /// The rows of a view, as narrowed by the search.
     fn rows(&self, view: View) -> Vec<Row> {
+        let mut rows = self.all_rows(view);
+        if !self.query_cache.is_empty() {
+            rows.retain(|row| search::matches(row, &self.query_cache));
+        }
+        rows
+    }
+
+    fn all_rows(&self, view: View) -> Vec<Row> {
         let mut rows: Vec<_> = self
             .issues_in(view)
             .map(|issue| {
@@ -954,8 +1199,8 @@ impl Sumi {
                 row
             })
             .collect();
-        // Stable, so the order from GitHub is kept within each group.
-        rows.sort_by_key(|row| !row.priority);
+        // Stable, so the order from GitHub is kept among todos without a due date.
+        rows.sort_by_key(|row| (!row.priority, row.due.is_none(), row.due));
         if view == View::Inbox {
             let drafts = self.drafts.iter().map(|draft| Row {
                 number: None,
@@ -963,6 +1208,7 @@ impl Sumi {
                 title: draft.text.clone().into(),
                 labels: SharedString::default(),
                 priority: false,
+                due: draft.due,
                 mark: Mark::Draft {
                     sending: draft.sending,
                 },
@@ -1022,10 +1268,11 @@ impl Sumi {
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
+        let (text, due) = due::split(&text, due::today());
         if text.is_empty() {
             return;
         }
-        let draft = Draft::new(text);
+        let draft = Draft::new(text, due);
         let id = draft.id;
         self.drafts.insert(0, draft);
         // Make the added todo visible.
@@ -1218,12 +1465,29 @@ fn render_hint(keys: &'static str, label: String, colors: Palette) -> impl IntoE
 
 impl Sumi {
     /// The keys that work right now.
-    fn hints(&self, in_list: bool, in_page: bool, wide: bool) -> Vec<(&'static str, String)> {
+    fn hints(&self, focus: Focus, wide: bool) -> Vec<(&'static str, String)> {
+        let (in_list, in_page) = (focus == Focus::List, focus == Focus::Page);
         if self.editing.is_some() {
-            return vec![("enter", tr!("hint.save")), ("esc", tr!("hint.cancel"))];
+            let mut hints = vec![("enter", tr!("hint.save")), ("esc", tr!("hint.cancel"))];
+            if self.editing.as_ref().is_some_and(|editing| editing.due) {
+                hints.push(("", tr!("hint.due_examples")));
+            }
+            return hints;
         }
         if in_page {
             return vec![("esc", tr!("hint.to_list"))];
+        }
+        match focus {
+            Focus::Suggesting => {
+                return vec![("tab", tr!("hint.use_label")), ("↑ ↓", tr!("hint.move"))];
+            }
+            Focus::Search => {
+                return vec![
+                    ("enter", tr!("hint.to_list")),
+                    ("esc", tr!("hint.end_search")),
+                ];
+            }
+            _ => {}
         }
         if !in_list {
             return vec![("enter", tr!("hint.add")), ("esc", tr!("hint.to_list"))];
@@ -1235,9 +1499,11 @@ impl Sumi {
             match self.view {
                 View::Inbox => {
                     hints.extend([("x", tr!("hint.done")), ("m", tr!("hint.to_open"))]);
+                    hints.extend([("p", self.priority_hint()), ("d", tr!("hint.due"))]);
                 }
                 View::Open => {
                     hints.extend([("x", tr!("hint.done")), ("m", tr!("hint.to_inbox"))]);
+                    hints.extend([("p", self.priority_hint()), ("d", tr!("hint.due"))]);
                 }
                 View::Done => hints.push(("x", tr!("hint.reopen"))),
             }
@@ -1249,8 +1515,25 @@ impl Sumi {
                 ]);
             }
         }
-        hints.extend([("n", tr!("hint.write")), ("1 2 3", tr!("hint.switch"))]);
+        hints.push(("n", tr!("hint.write")));
+        if self.searching || !self.query_cache.is_empty() {
+            hints.push(("esc", tr!("hint.end_search")));
+        } else {
+            hints.push(("/", tr!("hint.search")));
+        }
+        hints.push(("1 2 3", tr!("hint.switch")));
         hints
+    }
+
+    fn priority_hint(&self) -> String {
+        if self
+            .selected_issue()
+            .is_some_and(|issue| issue.has_label(PRIORITY_LABEL))
+        {
+            tr!("hint.unprioritize")
+        } else {
+            tr!("hint.prioritize")
+        }
     }
 
     fn is_editing(&self, number: Option<u64>) -> bool {
@@ -1293,7 +1576,9 @@ impl Sumi {
         let done = matches!(row.mark, Mark::Done | Mark::Sealed);
         let sealed = row.mark == Mark::Sealed;
         let number = row.number;
-        let editing = self.is_editing(number);
+        let editing_due = self.is_editing(number) && self.editing.as_ref().is_some_and(|e| e.due);
+        let editing = self.is_editing(number) && !editing_due;
+        let due = row.due.map(|due| due::describe(due, due::today()));
         let unsent = row
             .draft
             .filter(|_| row.mark == Mark::Draft { sending: false });
@@ -1361,6 +1646,33 @@ impl Sumi {
                     .text_color(colors.muted)
                     .child(row.labels),
             )
+            .when(editing_due, |row| {
+                row.child(
+                    div()
+                        .key_context(EDIT_CONTEXT)
+                        .on_action(cx.listener(Self::cancel_title))
+                        .flex_none()
+                        .w(dp(150.))
+                        .h(dp(20.))
+                        .flex()
+                        .items_center()
+                        .text_size(dp(12.))
+                        .child(Input::new(&self.title_input).appearance(false).p_0()),
+                )
+            })
+            .when_some(due.filter(|_| !editing_due), |row, (text, overdue)| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(dp(12.))
+                        .text_color(if overdue {
+                            colors.vermilion
+                        } else {
+                            colors.muted
+                        })
+                        .child(text),
+                )
+            })
             .when_some(unsent, |row, id| {
                 row.child(
                     div()
@@ -1416,12 +1728,19 @@ impl Render for Sumi {
         let rows = self.rows(self.view);
         let placeholder = rows.is_empty().then(|| {
             let text = match (&self.issues, self.loading) {
+                (Some(_), _) if !self.query_cache.is_empty() => tr!("list.no_match"),
                 (Some(_), _) => tr!("list.empty"),
                 (None, true) => tr!("list.loading"),
                 (None, false) => tr!("list.unavailable"),
             };
             div().p(dp(10.)).text_color(colors.muted).child(text)
         });
+        let typing = self.input.focus_handle(cx).is_focused(window);
+        let suggestions = if typing {
+            self.suggestions(cx)
+        } else {
+            Vec::new()
+        };
         let wide = Self::has_room_for_page(window);
         if wide {
             if self.list_focus.is_focused(window) {
@@ -1441,6 +1760,17 @@ impl Render for Sumi {
         // While typing, no row is selected and every row stays on one line.
         let selected = (in_page || self.list_focus.is_focused(window))
             .then_some(self.selected[self.view as usize]);
+        let focus = if in_page {
+            Focus::Page
+        } else if selected.is_some() {
+            Focus::List
+        } else if !suggestions.is_empty() {
+            Focus::Suggesting
+        } else if self.search.focus_handle(cx).is_focused(window) {
+            Focus::Search
+        } else {
+            Focus::Input
+        };
         let mut after_priority = false;
         let mut elements = Vec::with_capacity(rows.len());
         for (index, row) in rows.into_iter().enumerate() {
@@ -1471,6 +1801,7 @@ impl Render for Sumi {
                 div()
                     .key_context(ADD_CONTEXT)
                     .on_action(cx.listener(Self::focus_list))
+                    .relative()
                     .h_flex()
                     .gap_1()
                     .px(dp(20.))
@@ -1485,8 +1816,18 @@ impl Render for Sumi {
                     .child(
                         div()
                             .flex_1()
+                            .when(!suggestions.is_empty(), |input| {
+                                input
+                                    .key_context(SUGGESTING_CONTEXT)
+                                    .on_action(cx.listener(Self::accept_suggestion))
+                                    .on_action(cx.listener(Self::next_suggestion))
+                                    .on_action(cx.listener(Self::previous_suggestion))
+                            })
                             .child(Input::new(&self.input).appearance(false).large()),
-                    ),
+                    )
+                    .when(!suggestions.is_empty(), |header| {
+                        header.child(self.render_suggestions(suggestions, colors, cx))
+                    }),
             )
             .child(
                 div()
@@ -1527,6 +1868,13 @@ impl Render for Sumi {
                                             ),
                                     ),
                             )
+                            .when(self.searching || !self.query_cache.is_empty(), |list| {
+                                list.child(
+                                    self.render_search(colors)
+                                        .on_action(cx.listener(Self::end_search))
+                                        .on_action(cx.listener(Self::focus_list)),
+                                )
+                            })
                             .children(
                                 [&self.startup_error, &self.error]
                                     .into_iter()
@@ -1567,6 +1915,10 @@ impl Render for Sumi {
                                     .on_action(cx.listener(Self::select_previous))
                                     .on_action(cx.listener(Self::toggle_done_selected))
                                     .on_action(cx.listener(Self::toggle_inbox_selected))
+                                    .on_action(cx.listener(Self::toggle_priority_selected))
+                                    .on_action(cx.listener(Self::edit_due_selected))
+                                    .on_action(cx.listener(Self::start_search))
+                                    .on_action(cx.listener(Self::end_search))
                                     .on_action(cx.listener(Self::enter_selected))
                                     .on_action(cx.listener(Self::edit_selected))
                                     .on_action(cx.listener(Self::open_selected))
@@ -1597,7 +1949,9 @@ impl Render for Sumi {
             .child(
                 div()
                     .flex()
-                    .gap_4()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_1()
                     .px(dp(20.))
                     .py_2()
                     .border_t_1()
@@ -1605,7 +1959,7 @@ impl Render for Sumi {
                     .text_size(dp(12.))
                     .text_color(colors.muted)
                     .children(
-                        self.hints(selected.is_some(), in_page, wide)
+                        self.hints(focus, wide)
                             .into_iter()
                             .map(|(keys, label)| render_hint(keys, label, colors)),
                     )
@@ -1669,6 +2023,7 @@ fn main() {
                 login: Login::github(),
                 pending: Pending::default(),
                 open_page: Rc::new(web::open),
+                labels: Arc::new(github::label_names),
                 save_preferences: Arc::new(storage::save_preferences),
                 forget_data: Rc::new(|page, cx| {
                     storage::forget_caches();
@@ -1773,6 +2128,7 @@ mod tests {
             login: no_login(),
             pending: Pending::default(),
             open_page: Rc::new(|_, _, _| Err("失敗".into())),
+            labels: Arc::new(|_| Ok(vec!["dev".into(), "docs".into()])),
             save_preferences: Arc::new(|_| Ok(())),
             forget_data: Rc::new(|_, _| {}),
         };
@@ -2055,7 +2411,7 @@ mod tests {
     #[gpui_kit::test]
     fn unsent_todo_survives_a_restart_and_can_be_resent(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("sumi-test-{}", Uuid::new_v4()));
-        drafts::save(&dir, &[Draft::new("a".into())]).unwrap();
+        drafts::save(&dir, &[Draft::new("a".into(), None)]).unwrap();
         let calls = AtomicUsize::new(0);
         let create: Create = Arc::new(move |_, draft| match calls.fetch_add(1, Ordering::SeqCst) {
             0 => Err(not_sent()),
@@ -2104,9 +2460,9 @@ mod tests {
         cx.run_until_parked();
 
         sumi.update(cx, |sumi, cx| {
-            let mut arrived = Draft::new("a".into());
+            let mut arrived = Draft::new("a".into(), None);
             arrived.maybe_sent = true;
-            let mut missing = Draft::new("b".into());
+            let mut missing = Draft::new("b".into(), None);
             missing.maybe_sent = true;
             sumi.drafts = vec![arrived.clone(), missing.clone()];
             // Created while the reload was running, so it is not in the fetched list.
@@ -2147,6 +2503,178 @@ mod tests {
         sumi.read_with(cx, |sumi, _| {
             assert_eq!(numbers(sumi, View::Done), [1]);
             assert!(sumi.issues_in(View::Done).all(|i| i.has_label(INBOX_LABEL)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn p_marks_a_todo_as_high_priority_and_back(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(priority_issues())), cx);
+        cx.run_until_parked();
+
+        // The last one joins the high priority ones at the top and stays selected.
+        cx.simulate_keystrokes("escape 2 j j p");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            let rows = sumi.rows(View::Open);
+            let numbers: Vec<_> = rows.iter().filter_map(|row| row.number).collect();
+            assert_eq!(numbers, [2, 1, 3]);
+            assert_eq!(selected_number(sumi), Some(2));
+            assert!(sumi.changes.is_empty());
+        });
+
+        cx.simulate_keystrokes("p");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Open), [1, 3, 2]);
+        });
+    }
+
+    fn due_issues() -> Vec<Issue> {
+        let today = due::today();
+        let date = |days: i64| {
+            today
+                .checked_add(jiff::ToSpan::days(days))
+                .unwrap()
+                .to_string()
+        };
+        let field = |value: String| {
+            format!(
+                r#"[{{"issue_field_name": "Target date", "data_type": "date", "value": "{value}"}}]"#
+            )
+        };
+        serde_json::from_str(&format!(
+            r#"[
+                {{"number": 4, "title": "a", "state": "open", "labels": []}},
+                {{"number": 3, "title": "b", "state": "open", "labels": [],
+                  "issue_field_values": {}}},
+                {{"number": 2, "title": "c", "state": "open", "labels": [],
+                  "issue_field_values": {}}},
+                {{"number": 1, "title": "d", "state": "open",
+                  "labels": [{{"name": "high-priority"}}]}}
+            ]"#,
+            field(date(5)),
+            field(date(-1)),
+        ))
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn due_dates_come_first_by_date_and_d_changes_them(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(due_issues())), cx);
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Open), [1, 2, 3, 4]);
+            assert_eq!(
+                sumi.rows(View::Open)[1].due,
+                due::today().checked_sub(jiff::ToSpan::days(1)).ok()
+            );
+        });
+
+        // The last one gets a due date for tomorrow and moves up.
+        cx.simulate_keystrokes("escape 2 j j j d");
+        cx.simulate_input("明日");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Open), [1, 2, 4, 3]);
+            assert_eq!(selected_number(sumi), Some(4));
+            assert!(sumi.changes.is_empty());
+        });
+
+        // A word that is not a date stays to be fixed, and a blank clears the date.
+        cx.simulate_keystrokes("d");
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("someday");
+        cx.simulate_keystrokes("enter");
+        sumi.read_with(cx, |sumi, _| {
+            assert!(sumi.error.as_ref().unwrap().contains("someday"));
+            assert!(sumi.editing.as_ref().is_some_and(|editing| editing.due));
+        });
+        cx.simulate_keystrokes(
+            "backspace backspace backspace backspace backspace backspace backspace",
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(numbers(sumi, View::Open), [1, 2, 3, 4]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_due_word_in_the_input_becomes_the_due_date(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
+        cx.run_until_parked();
+        sumi.update(cx, |sumi, _| {
+            sumi.backend.create = Arc::new(|_, _| Err(not_sent()));
+        });
+
+        cx.simulate_input("本を返す ^+3");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            let draft = &sumi.drafts[0];
+            assert_eq!(draft.text, "本を返す");
+            assert_eq!(
+                draft.due,
+                due::today().checked_add(jiff::ToSpan::days(3)).ok()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn slash_narrows_the_list_and_escape_brings_it_back(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(priority_issues())), cx);
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape 2 /");
+        cx.simulate_input("#dev");
+        sumi.read_with(cx, |sumi, _| {
+            let rows = sumi.rows(View::Open);
+            assert_eq!(
+                rows.iter().filter_map(|row| row.number).collect::<Vec<_>>(),
+                [3]
+            );
+        });
+
+        // Keys work on what was found, and the search stays until escape.
+        cx.simulate_keystrokes("enter p");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(sumi.rows(View::Open).len(), 1);
+            assert!(sumi.rows(View::Open)[0].priority);
+        });
+
+        cx.simulate_keystrokes("escape");
+        sumi.read_with(cx, |sumi, cx| {
+            assert!(!sumi.searching);
+            assert_eq!(sumi.search.read(cx).value(), "");
+            assert_eq!(sumi.rows(View::Open).len(), 3);
+            assert_eq!(selected_number(sumi), Some(3));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hash_offers_labels_and_tab_takes_one(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(priority_issues())), cx);
+        cx.run_until_parked();
+
+        cx.simulate_input("fix #d");
+        sumi.read_with(cx, |sumi, cx| {
+            assert_eq!(sumi.suggestions(cx), ["dev", "docs"]);
+        });
+        cx.simulate_keystrokes("down tab");
+        cx.simulate_input("now");
+        sumi.read_with(cx, |sumi, cx| {
+            assert_eq!(sumi.input.read(cx).value(), "fix #docs now");
+            assert!(sumi.suggestions(cx).is_empty());
+        });
+
+        // Enter takes the label instead of adding the todo.
+        cx.simulate_input(" #o");
+        cx.simulate_keystrokes("enter");
+        sumi.read_with(cx, |sumi, cx| {
+            assert_eq!(sumi.input.read(cx).value(), "fix #docs now #ops ");
+            assert!(sumi.drafts.is_empty());
         });
     }
 
@@ -2340,7 +2868,7 @@ mod tests {
         cx.simulate_input("bc");
         sumi.update(cx, |sumi, cx| {
             let mut issues = issues();
-            issues[0].set_inbox(false);
+            issues[0].set_label(INBOX_LABEL, false);
             sumi.replace_issues(issues, cx);
             assert!(sumi.editing.is_none());
             assert!(sumi.error.as_ref().unwrap().contains("abc"));
@@ -2746,7 +3274,7 @@ mod tests {
         let (sumi, cx) = open_with(Arc::new(|_| Ok(issues())), cx);
         cx.run_until_parked();
         sumi.update(cx, |sumi, _| {
-            let mut draft = Draft::new("a".into());
+            let mut draft = Draft::new("a".into(), None);
             draft.sending = true;
             sumi.drafts = vec![draft];
         });
@@ -2944,11 +3472,39 @@ mod tests {
     #[gpui_kit::test]
     fn entering_a_page_waits_until_it_is_open(cx: &mut TestAppContext) {
         let (sumi, cx) = open_with(Arc::new(|_| Ok(dated_issues(["1", "1"]))), cx);
-        fake_pages(&sumi, cx);
+        let (_, reports) = fake_pages(&sumi, cx);
         cx.run_until_parked();
         cx.simulate_keystrokes("escape 2 j enter");
         settle(cx);
+        // Until something is drawn, the page is hidden and cannot take the keyboard.
+        cx.update(|window, cx| assert!(!sumi.read(cx).pages.is_focused(window, cx)));
+        reports.borrow()[0](web::Event::Finished);
+        cx.run_until_parked();
         cx.update(|window, cx| assert!(sumi.read(cx).pages.is_focused(window, cx)));
+    }
+
+    #[gpui_kit::test]
+    fn a_spare_web_view_waits_for_the_next_page(cx: &mut TestAppContext) {
+        let (sumi, cx) = open_with(Arc::new(|_| Ok(dated_issues(["1", "1"]))), cx);
+        let (log, reports) = fake_pages(&sumi, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape 2");
+        settle(cx);
+        settle(cx);
+        // One for the page shown, and one spare that loads nothing yet.
+        assert_eq!(reports.borrow().len(), 2);
+        assert_eq!(log.borrow().len(), 1);
+
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        settle(cx);
+        let loaded = |page, number: u64| (page, format!("o/r/issues/{number}"), Load::Fresh);
+        assert_eq!(*log.borrow(), [loaded(1, 8), loaded(2, 7)]);
+        // The spare reports for its todo, and a new spare is ready.
+        reports.borrow()[1](web::Event::Finished);
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, _| assert!(sumi.pages.is_painted(7)));
+        assert_eq!(reports.borrow().len(), 3);
     }
 
     #[gpui_kit::test]
@@ -3137,6 +3693,24 @@ mod tests {
         cx.simulate_keystrokes("left escape");
         cx.run_until_parked();
         assert_eq!(test.progress(cx), Some((0, 6)));
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_cache_every_page_again_on_request(cx: &mut TestAppContext) {
+        let (test, cx) = Prefetching::start(many_issues(2), cx);
+        test.finish(0, 1, cx);
+        test.finish(1, 2, cx);
+        assert_eq!(test.progress(cx), None);
+        let before = test.log.borrow().len();
+
+        // Unchanged pages are read again, starting at once.
+        cx.simulate_keystrokes(SETTINGS_KEY);
+        cx.simulate_keystrokes("down down down enter");
+        cx.run_until_parked();
+        assert_eq!(test.progress(cx), Some((0, 2)));
+        assert_eq!(test.log.borrow().len(), before + 2);
+        test.sumi
+            .read_with(cx, |sumi, _| assert!(!sumi.pages.is_saved(2, "1")));
     }
 
     #[gpui_kit::test]

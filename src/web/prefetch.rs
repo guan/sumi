@@ -67,7 +67,7 @@ impl Sumi {
         views.sort_by_key(|view| *view != self.view);
         let wanted: VecDeque<_> = views
             .into_iter()
-            .flat_map(|view| self.rows(view))
+            .flat_map(|view| self.all_rows(view))
             .filter_map(|row| row.number)
             .filter(|number| self.needs_prefetch(*number))
             .filter(|number| {
@@ -121,6 +121,17 @@ impl Sumi {
             }
         }));
         cx.notify();
+    }
+
+    /// Caches every page again, also the ones that have not changed, for when pages on disk
+    /// look wrong.
+    pub fn refresh_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !SUPPORTED || self.preferences.no_prefetch {
+            return;
+        }
+        self.pages.prefetch.stop();
+        self.pages.forget_saved();
+        self.start_prefetch(window, cx);
     }
 
     /// After logging in, what could not be read before can be.

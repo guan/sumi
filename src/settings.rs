@@ -475,14 +475,29 @@ impl Sumi {
                 (true, "prefetch-on", tr!("settings.on")),
                 (false, "prefetch-off", tr!("settings.off")),
             ];
-            group().children(choices.map(|(on, id, label)| {
-                choice(id.into(), label.into(), self.preferences.no_prefetch != on).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.setting = Setting::Prefetch;
-                        this.set_prefetch(on, window, cx);
-                    }),
+            let refresh = (!self.preferences.no_prefetch).then(|| {
+                choice(
+                    "refresh-cache".into(),
+                    tr!("settings.refresh_cache").into(),
+                    false,
                 )
-            }))
+                .role(Role::Button)
+                .ml_2()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.setting = Setting::Prefetch;
+                    this.refresh_cache(window, cx);
+                }))
+            });
+            group()
+                .children(choices.map(|(on, id, label)| {
+                    choice(id.into(), label.into(), self.preferences.no_prefetch != on).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.setting = Setting::Prefetch;
+                            this.set_prefetch(on, window, cx);
+                        }),
+                    )
+                }))
+                .children(refresh)
         });
         let actions = self.account_actions();
         let account_note = if actions == [AccountAction::LogIn] {
@@ -587,6 +602,7 @@ impl Sumi {
         match self.setting {
             Setting::Repository => self.change_repo(&ChangeRepo, window, cx),
             Setting::Account => self.run_account_action(self.account_action, window, cx),
+            Setting::Prefetch => self.refresh_cache(window, cx),
             _ => {}
         }
     }
