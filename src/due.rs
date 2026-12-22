@@ -1,6 +1,6 @@
 //! Due dates: the "Target date" issue field, written as `^fri` or `^12/20` in the input.
 
-use jiff::{ToSpan as _, ZonedDateTime, civil::Date};
+use jiff::{Timestamp, ToSpan as _, ZonedDateTime, civil::Date, tz::TimeZone};
 
 /// The name GitHub gives the date field in its starter set, so the same field works on GitHub.
 pub const FIELD: &str = "Target date";
@@ -84,10 +84,50 @@ pub fn describe(due: Date, today: Date) -> (String, bool) {
         1 => tr!("due.tomorrow"),
         -1 => tr!("due.yesterday"),
         2..=6 => weekday_name(due),
-        _ if due.year() == today.year() => format!("{}/{}", due.month(), due.day()),
-        _ => format!("{}/{}/{}", due.year(), due.month(), due.day()),
+        _ => numeric(due, today),
     };
     (text, days < 0)
+}
+
+fn numeric(date: Date, today: Date) -> String {
+    if date.year() == today.year() {
+        format!("{}/{}", date.month(), date.day())
+    } else {
+        format!("{}/{}/{}", date.year(), date.month(), date.day())
+    }
+}
+
+/// The local date of a time from GitHub, like `2026-04-02T01:23:45Z`.
+pub fn local_date(time: &str) -> Option<Date> {
+    let time: Timestamp = time.parse().ok()?;
+    Some(time.to_zoned_datetime(TimeZone::system()).date())
+}
+
+pub fn created(date: Date, today: Date) -> String {
+    let (day, weekday) = (numeric(date, today), weekday_name(date));
+    tr!("list.created", date = day, weekday = weekday)
+}
+
+pub fn closed(date: Date, today: Date) -> String {
+    let (day, weekday) = (numeric(date, today), weekday_name(date));
+    tr!("list.closed", date = day, weekday = weekday)
+}
+
+/// How long ago a todo was created, and whether that is a month or more. `None` on the same day.
+pub fn age(created: Date, today: Date) -> Option<(String, bool)> {
+    let days = (today - created).get_days();
+    if days <= 0 {
+        return None;
+    }
+    let months = (i32::from(today.year()) - i32::from(created.year())) * 12
+        + i32::from(today.month())
+        - i32::from(created.month())
+        - i32::from(today.day() < created.day());
+    Some(match months {
+        0 => (tr!("list.age_days", count = days), false),
+        1..=11 => (tr!("list.age_months", count = months), true),
+        _ => (tr!("list.age_years", count = months / 12), true),
+    })
 }
 
 fn weekday_name(date: Date) -> String {
@@ -167,5 +207,17 @@ mod tests {
             parse(&short(date(2026, 12, 30), TODAY), TODAY),
             Some(date(2026, 12, 30))
         );
+    }
+
+    #[test]
+    fn age_counts_whole_months() {
+        let age = |created| age(created, TODAY).map(|(_, old)| old);
+        assert_eq!(age(date(2026, 12, 18)), None);
+        assert_eq!(age(date(2026, 12, 17)), Some(false));
+        assert_eq!(age(date(2026, 11, 19)), Some(false));
+        assert_eq!(age(date(2026, 11, 18)), Some(true));
+        assert_eq!(age(date(2024, 12, 19)), Some(true));
+        // The clock of this computer may be behind.
+        assert_eq!(age(date(2026, 12, 19)), None);
     }
 }

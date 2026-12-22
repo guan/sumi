@@ -21,6 +21,9 @@ pub struct Issue {
     pub number: u64,
     pub title: String,
     pub state: State,
+    /// Missing in caches of older versions.
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub closed_at: Option<String>,
     /// Changes with comments too, so it tells whether the page is still current.
     #[serde(default)]

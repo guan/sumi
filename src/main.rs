@@ -47,10 +47,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity, FocusHandle,
-    Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::FluentBuilder as _, px, relative, size,
+    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TaskExt as _,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px,
+    relative, size,
 };
 use guide::{Back, CHOOSE_CONTEXT, GUIDE_CONTEXT, Guide, Login, NextRepo, PreviousRepo, Proceed};
 use jiff::civil::Date;
@@ -296,9 +297,12 @@ struct Row {
     number: Option<u64>,
     draft: Option<Uuid>,
     title: SharedString,
-    labels: SharedString,
+    labels: Vec<SharedString>,
     priority: bool,
     due: Option<Date>,
+    created: Option<Date>,
+    /// Only for done todos.
+    closed: Option<Date>,
     mark: Mark,
 }
 
@@ -310,15 +314,22 @@ impl Row {
             .map(|label| label.name.as_str())
             // These two are shown by the tab and the circle.
             .filter(|name| ![INBOX_LABEL, PRIORITY_LABEL].contains(name))
-            .collect::<Vec<_>>();
+            .map(|name| name.to_string().into())
+            .collect();
         let priority = issue.has_label(PRIORITY_LABEL);
         Self {
             number: Some(issue.number),
             draft: None,
             title: issue.title.clone().into(),
-            labels: labels.join("  ").into(),
+            labels,
             priority: priority && issue.state == State::Open,
             due: issue.due().filter(|_| issue.state == State::Open),
+            created: issue.created_at.as_deref().and_then(due::local_date),
+            closed: issue
+                .closed_at
+                .as_deref()
+                .filter(|_| issue.state == State::Closed)
+                .and_then(due::local_date),
             mark: match issue.state {
                 State::Closed => Mark::Done,
                 State::Open => Mark::Todo { priority },
@@ -1342,9 +1353,11 @@ impl Sumi {
                 number: None,
                 draft: Some(draft.id),
                 title: draft.text.clone().into(),
-                labels: SharedString::default(),
+                labels: Vec::new(),
                 priority: false,
                 due: draft.due,
+                created: None,
+                closed: None,
                 mark: Mark::Draft {
                     sending: draft.sending,
                 },
@@ -1543,6 +1556,9 @@ impl Sumi {
     }
 }
 
+/// Of the card that holds the rows.
+const CARD_RADIUS: Pixels = px(8.);
+
 fn render_mark(mark: Mark, colors: Palette) -> impl IntoElement {
     let shape = div()
         .flex_none()
@@ -1705,7 +1721,7 @@ impl Sumi {
         index: usize,
         row: Row,
         selected: bool,
-        starts_group: bool,
+        last: bool,
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1714,7 +1730,34 @@ impl Sumi {
         let number = row.number;
         let editing_due = self.is_editing(number) && self.editing.as_ref().is_some_and(|e| e.due);
         let editing = self.is_editing(number) && !editing_due;
-        let due = row.due.map(|due| due::describe(due, due::today()));
+        let mono = cx.theme().mono_font_family.clone();
+        let today = due::today();
+        let date = match (row.closed, row.created) {
+            (Some(closed), _) => Some(due::closed(closed, today)),
+            (None, Some(created)) => Some(due::created(created, today)),
+            (None, None) => None,
+        };
+        // A due date says more about when to act than the age does.
+        let badge = if let Some(due) = row.due {
+            let (text, overdue) = due::describe(due, today);
+            let color = if overdue {
+                colors.vermilion
+            } else {
+                colors.text
+            };
+            Some((tr!("list.due", date = text), color, colors.selection))
+        } else {
+            row.created
+                .filter(|_| !done)
+                .and_then(|created| due::age(created, today))
+                .map(|(text, old)| {
+                    if old {
+                        (text, colors.amber, colors.amber_background)
+                    } else {
+                        (text, colors.muted, colors.selection)
+                    }
+                })
+        };
         let unsent = row
             .draft
             .filter(|_| row.mark == Mark::Draft { sending: false });
@@ -1724,10 +1767,12 @@ impl Sumi {
             .flex_none()
             .items_start()
             .gap(dp(10.))
-            .px(dp(10.))
-            .py(dp(7.))
-            .when(starts_group, |row| row.mt(dp(10.)))
-            .rounded(px(6.))
+            .px(dp(12.))
+            .py(dp(10.))
+            .when(!last, |row| row.border_b_1().border_color(colors.line))
+            // The card does not clip its corners.
+            .when(index == 0, |row| row.rounded_t(CARD_RADIUS))
+            .when(last, |row| row.rounded_b(CARD_RADIUS))
             .when(selected, |row| row.bg(colors.selection))
             .child(
                 div()
@@ -1747,40 +1792,65 @@ impl Sumi {
                     })
                     .child(render_mark(row.mark, colors)),
             )
-            .when(editing, |row| {
-                row.child(
-                    div()
-                        .key_context(EDIT_CONTEXT)
-                        .on_action(cx.listener(Self::cancel_title))
-                        .flex_1()
-                        .min_w_0()
-                        // The input is taller than a line. Centering it in one keeps the row
-                        // from moving when editing starts.
-                        .h(dp(20.))
-                        .flex()
-                        .items_center()
-                        .child(Input::new(&self.title_input).appearance(false).p_0()),
-                )
-            })
-            .when(!editing, |element| {
-                element.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        // Only the selected row shows its whole title. `truncate` would also clip
-                        // the ellipsis, which can end slightly past the measured width.
-                        .when(!selected, |title| title.whitespace_nowrap().text_ellipsis())
-                        .when(done, |title| title.text_color(colors.muted))
-                        .when(sealed, |title| title.line_through())
-                        .child(row.title.clone()),
-                )
-            })
             .child(
                 div()
                     .flex_none()
+                    .min_w(dp(34.))
+                    .font_family(mono.clone())
                     .text_size(dp(12.))
                     .text_color(colors.muted)
-                    .child(row.labels),
+                    .children(number.map(|number| format!("#{number}"))),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(dp(3.))
+                    .when(editing, |column| {
+                        column.child(
+                            div()
+                                .key_context(EDIT_CONTEXT)
+                                .on_action(cx.listener(Self::cancel_title))
+                                // The input is taller than a line. Centering it in one keeps the
+                                // row from moving when editing starts.
+                                .h(dp(20.))
+                                .flex()
+                                .items_center()
+                                .child(Input::new(&self.title_input).appearance(false).p_0()),
+                        )
+                    })
+                    .when(!editing, |column| {
+                        column.child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(done, |title| title.text_color(colors.muted))
+                                .when(sealed, |title| title.line_through())
+                                .child(row.title.clone()),
+                        )
+                    })
+                    .when(date.is_some() || !row.labels.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(dp(8.))
+                                .gap_y(dp(4.))
+                                .text_size(dp(12.))
+                                .text_color(colors.muted)
+                                .children(date.map(|date| div().font_family(mono).child(date)))
+                                .children(row.labels.into_iter().map(|label| {
+                                    div()
+                                        .px(dp(7.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(colors.line)
+                                        .bg(colors.background)
+                                        .child(label)
+                                })),
+                        )
+                    }),
             )
             .when(editing_due, |row| {
                 row.child(
@@ -1796,19 +1866,27 @@ impl Sumi {
                         .child(Input::new(&self.title_input).appearance(false).p_0()),
                 )
             })
-            .when_some(due.filter(|_| !editing_due), |row, (text, overdue)| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(dp(12.))
-                        .text_color(if overdue {
-                            colors.vermilion
-                        } else {
-                            colors.muted
-                        })
-                        .child(text),
-                )
-            })
+            .when_some(
+                badge.filter(|_| !editing_due),
+                |row, (text, color, background)| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .px(dp(8.))
+                            .rounded_full()
+                            // Still visible as a shape on the selected row.
+                            .bg(if selected && background == colors.selection {
+                                colors.card
+                            } else {
+                                background
+                            })
+                            .text_size(dp(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(text),
+                    )
+                },
+            )
             .when_some(unsent, |row, id| {
                 row.child(
                     div()
@@ -1893,7 +1971,7 @@ impl Render for Sumi {
             self.pages.hide();
         }
         let in_page = self.pages.is_focused(window, cx);
-        // While typing, no row is selected and every row stays on one line.
+        // While typing, no row is selected.
         let selected = (in_page || self.list_focus.is_focused(window))
             .then_some(self.selected[self.view as usize]);
         let focus = if in_page {
@@ -1907,18 +1985,15 @@ impl Render for Sumi {
         } else {
             Focus::Input
         };
-        let mut after_priority = false;
+        let last = rows.len().saturating_sub(1);
         let mut elements = Vec::with_capacity(rows.len());
         for (index, row) in rows.into_iter().enumerate() {
-            let priority = row.priority;
             let editing = self.is_editing(row.number);
-            let starts_group = after_priority && !priority;
-            after_priority = priority;
             elements.push(self.render_row(
                 index,
                 row,
                 selected == Some(index) || editing,
-                starts_group,
+                last == index,
                 colors,
                 cx,
             ));
@@ -2044,43 +2119,58 @@ impl Render for Sumi {
                             }))
                             .child(
                                 div()
-                                    .id(("list", self.view as usize))
-                                    // While editing, keys like `j` are text.
-                                    .when(self.editing.is_none(), |list| {
-                                        list.key_context(LIST_CONTEXT)
-                                    })
-                                    .track_focus(&self.list_focus)
-                                    .on_action(cx.listener(Self::select_next))
-                                    .on_action(cx.listener(Self::select_previous))
-                                    .on_action(cx.listener(Self::toggle_done_selected))
-                                    .on_action(cx.listener(Self::toggle_inbox_selected))
-                                    .on_action(cx.listener(Self::toggle_priority_selected))
-                                    .on_action(cx.listener(Self::edit_due_selected))
-                                    .on_action(cx.listener(Self::start_search))
-                                    .on_action(cx.listener(Self::end_search))
-                                    .on_action(cx.listener(Self::enter_selected))
-                                    .on_action(cx.listener(Self::edit_selected))
-                                    .on_action(cx.listener(Self::open_selected))
-                                    .on_action(cx.listener(Self::focus_input))
-                                    .on_action(cx.listener(Self::refresh_page))
-                                    .on_action(cx.listener(|this, _: &ShowInbox, window, cx| {
-                                        this.show(View::Inbox, window, cx)
-                                    }))
-                                    .on_action(cx.listener(|this, _: &ShowOpen, window, cx| {
-                                        this.show(View::Open, window, cx)
-                                    }))
-                                    .on_action(cx.listener(|this, _: &ShowDone, window, cx| {
-                                        this.show(View::Done, window, cx)
-                                    }))
                                     .v_flex()
                                     .flex_1()
                                     .min_h_0()
                                     .px(dp(10.))
-                                    .pb_2()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll[self.view as usize])
-                                    .children(placeholder)
-                                    .children(elements),
+                                    .pb(dp(10.))
+                                    .child(
+                                        div()
+                                            .id(("list", self.view as usize))
+                                            // While editing, keys like `j` are text.
+                                            .when(self.editing.is_none(), |list| {
+                                                list.key_context(LIST_CONTEXT)
+                                            })
+                                            .track_focus(&self.list_focus)
+                                            .on_action(cx.listener(Self::select_next))
+                                            .on_action(cx.listener(Self::select_previous))
+                                            .on_action(cx.listener(Self::toggle_done_selected))
+                                            .on_action(cx.listener(Self::toggle_inbox_selected))
+                                            .on_action(cx.listener(Self::toggle_priority_selected))
+                                            .on_action(cx.listener(Self::edit_due_selected))
+                                            .on_action(cx.listener(Self::start_search))
+                                            .on_action(cx.listener(Self::end_search))
+                                            .on_action(cx.listener(Self::enter_selected))
+                                            .on_action(cx.listener(Self::edit_selected))
+                                            .on_action(cx.listener(Self::open_selected))
+                                            .on_action(cx.listener(Self::focus_input))
+                                            .on_action(cx.listener(Self::refresh_page))
+                                            .on_action(cx.listener(
+                                                |this, _: &ShowInbox, window, cx| {
+                                                    this.show(View::Inbox, window, cx)
+                                                },
+                                            ))
+                                            .on_action(cx.listener(
+                                                |this, _: &ShowOpen, window, cx| {
+                                                    this.show(View::Open, window, cx)
+                                                },
+                                            ))
+                                            .on_action(cx.listener(
+                                                |this, _: &ShowDone, window, cx| {
+                                                    this.show(View::Done, window, cx)
+                                                },
+                                            ))
+                                            .v_flex()
+                                            .min_h_0()
+                                            .rounded(CARD_RADIUS)
+                                            .border_1()
+                                            .border_color(colors.line)
+                                            .bg(colors.card)
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll[self.view as usize])
+                                            .children(placeholder)
+                                            .children(elements),
+                                    ),
                             ),
                     )
                     .when(wide, |row| row.child(self.render_page(colors, window, cx))),
@@ -2401,7 +2491,7 @@ mod tests {
             let rows = sumi.rows(View::Open);
             let numbers: Vec<_> = rows.iter().filter_map(|row| row.number).collect();
             assert_eq!(numbers, [1, 3, 2]);
-            assert_eq!(rows[0].labels, "ops");
+            assert_eq!(rows[0].labels, ["ops"]);
         });
     }
 

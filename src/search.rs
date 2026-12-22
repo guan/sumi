@@ -13,7 +13,7 @@ pub const SEARCH_CONTEXT: &str = "Search";
 gpui_kit::actions!(search, [StartSearch, EndSearch]);
 
 pub fn matches(row: &Row, query: &str) -> bool {
-    let text = format!("{} {}", row.title, row.labels).to_lowercase();
+    let text = format!("{} {}", row.title, row.labels.join(" ")).to_lowercase();
     query
         .to_lowercase()
         .split_whitespace()
@@ -64,9 +64,14 @@ mod tests {
             number: Some(1),
             draft: None,
             title: title.to_string().into(),
-            labels: labels.to_string().into(),
+            labels: labels
+                .split_whitespace()
+                .map(|l| l.to_string().into())
+                .collect(),
             priority: false,
             due: None,
+            created: None,
+            closed: None,
             mark: crate::Mark::Todo { priority: false },
         };
         assert!(matches(&row("Buy Milk", "home"), "milk"));
