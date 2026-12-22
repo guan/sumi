@@ -392,6 +392,24 @@ hint.use_label:
 hint.write:
   en: "write"
   ja: "書く"
+list.age_days:
+  en: "%{count}d"
+  ja: "%{count}日"
+list.age_months:
+  en: "%{count}mo"
+  ja: "%{count}ヶ月"
+list.age_years:
+  en: "%{count}y"
+  ja: "%{count}年"
+list.closed:
+  en: "Done %{weekday} %{date}"
+  ja: "完了 %{date}（%{weekday}）"
+list.created:
+  en: "Created %{weekday} %{date}"
+  ja: "作成 %{date}（%{weekday}）"
+list.due:
+  en: "Due %{date}"
+  ja: "期限 %{date}"
 list.empty:
   en: "Nothing here"
   ja: "ありません"

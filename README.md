@@ -110,6 +110,7 @@ The first build takes a while because it compiles every dependency. Later builds
 - [ ] `^fri`, `^tomorrow`, `^12/20` or `^+3` in the input becomes the due date, shown at the right end of the row and sent with the todo
 - [ ] `d` changes the due date of a todo and a blank one clears it; a word that is not a date stays in the input with a message
 - [ ] Todos with due dates come first, nearest first, and a past due date is red
+- [ ] Each row shows the number, the whole title, the creation date and the labels. At its right end is the due date or, without one, the age, in amber from one month on. Done todos show the date they were done instead
 - [ ] Typing `#` offers the labels of the repository; `Tab` or `Enter` takes one, and `↑` / `↓` choose
 - [ ] With the network off, an added todo is marked as unsent, survives a restart, and can be resent with `Enter` or edited with `e`
 - [ ] The colors follow the system light / dark appearance
