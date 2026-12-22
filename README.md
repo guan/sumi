@@ -3,7 +3,7 @@
 A small, fast todo app for developers, backed by GitHub issues, for Mac and Windows. The name comes from the Japanese 済み (*sumi*, "done") and 墨 (*sumi*, "ink").
 Built with [GPUI](https://gpui.rs/) and [GPUI Kit](https://github.com/longbridge/gpui-kit).
 
-[Website](https://guan.github.io/sumi/) · [Download](https://github.com/guan/sumi/releases/latest)
+[Website](https://guan.github.io/sumi/) · [Download for Mac](https://github.com/guan/sumi/releases/latest) · [for Windows](https://github.com/guan/sumi/releases/tag/v0.5.1)
 
 You can list, add, edit, complete and reopen todos, move them between Inbox and Open, mark them as high priority, give them due dates, and search them. Every change goes straight to GitHub: adding creates an issue with the `inbox` label, moving to Open removes that label, and completing closes the issue.
 A todo that could not be sent is marked as unsent and kept on disk until you resend it.
@@ -152,11 +152,13 @@ The exe is not signed, so Windows may warn about a downloaded copy: choose More 
 
 Each script also writes the zip's SHA-256 to `<zip>.sha256`. Attach both files to a release.
 
+Releases are for the Mac. Windows builds come with major versions only, as they take a while. When there is a new one, update the links to it in this file and in `site/index.html`.
+
 ### Updates
 
 Sumi looks for a new release when it starts, and once a day while it stays open. You can also choose **Check for Updates…** in the Sumi menu on a Mac. When there is one, a dialog offers **Update and Restart**: Sumi downloads the zip for your system, checks it against its `.sha256`, puts it in place of the installed copy, and opens again once changes have been sent. Choose **Later** to be asked again the next time Sumi starts.
 
-This works for `Sumi.app` and for the folder unpacked from the Windows zip. A copy built with Cargo only offers to open the release page. On a Mac, the folder that holds `Sumi.app` must be writable, as `/Applications` is for an administrator. After an update, macOS asks once more whether Sumi may use its login in the keychain.
+This works for `Sumi.app` and for the folder unpacked from the Windows zip. Releases without a zip for your system are skipped. A copy built with Cargo only offers to open the release page. On a Mac, the folder that holds `Sumi.app` must be writable, as `/Applications` is for an administrator. After an update, macOS asks once more whether Sumi may use its login in the keychain.
 
 The icon is drawn by `assets/icon.swift`. `assets/sumi.ico` holds the same drawing for Windows.
 
@@ -184,7 +186,7 @@ On a Mac, the `gpui-kit` driver can operate the real window and take screenshots
 printf 'wait 5000\nscreenshot /tmp/sumi.png\nquit\n' | GPUI_KIT_DRIVER=stdin cargo run --features gpui-kit/driver
 ```
 
-To check both systems in CI, run the `check` workflow manually from GitHub Actions. It also uploads the Windows zip for a release.
+To check both systems in CI, run the `check` workflow manually from GitHub Actions. It also uploads the Windows zip for a major release.
 
 ## License
 

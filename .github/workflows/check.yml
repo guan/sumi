@@ -1,6 +1,6 @@
 name: check
 
-# Manual runs only: the builds take a while. Attach the uploaded zips to a release.
+# Manual runs only: the builds take a while. Attach the uploaded zip to a major release.
 on: workflow_dispatch
 
 permissions:

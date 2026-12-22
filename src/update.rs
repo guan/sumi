@@ -14,7 +14,8 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use ureq::Agent;
 
-const LATEST: &str = "https://api.github.com/repos/guan/sumi/releases/latest";
+/// The list, as the latest release may have no zip for this system.
+const RELEASES: &str = "https://api.github.com/repos/guan/sumi/releases?per_page=100";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// How often to look again while Sumi stays open.
 pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -40,9 +41,11 @@ pub struct Download {
 }
 
 #[derive(Deserialize)]
-struct Latest {
+struct Published {
     tag_name: String,
     html_url: String,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<Asset>,
 }
@@ -53,43 +56,52 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// The latest release, if it is newer than this copy.
+/// The newest release for this copy, if it is newer than this copy.
 pub fn check() -> Result<Option<Release>, String> {
-    let latest: Latest = agent()
-        .get(LATEST)
+    let releases: Vec<Published> = agent()
+        .get(RELEASES)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "sumi")
         .call()
         .and_then(|mut response| response.body_mut().read_json())
         .map_err(|error| error.to_string())?;
-    Ok(newer(latest, CURRENT, installed().is_some()))
+    Ok(newest(releases, CURRENT, installed().is_some()))
 }
 
-fn newer(latest: Latest, current: &str, installable: bool) -> Option<Release> {
-    let version = latest.tag_name.trim_start_matches('v').to_string();
-    if parse(&version)? <= parse(current)? {
-        return None;
-    }
-    let url = |name: &str| {
-        latest
-            .assets
-            .iter()
-            .find(|asset| asset.name == name)
-            .map(|asset| asset.browser_download_url.clone())
-    };
-    let download = asset_name(&version)
-        .filter(|_| installable)
-        .and_then(|name| {
-            Some(Download {
-                zip: url(&name)?,
-                checksum: url(&format!("{name}.sha256"))?,
-            })
-        });
-    Some(Release {
-        version,
-        page: latest.html_url,
-        download,
-    })
+/// Not every release has a zip for every system, so an installed copy skips those without its
+/// own. A copy built with Cargo can be built again from any release.
+fn newest(releases: Vec<Published>, current: &str, installed: bool) -> Option<Release> {
+    let current = parse(current)?;
+    releases
+        .into_iter()
+        .filter(|release| !release.prerelease)
+        .filter_map(|release| {
+            let version = release.tag_name.trim_start_matches('v').to_string();
+            let number = parse(&version).filter(|number| *number > current)?;
+            let url = |name: &str| {
+                let mut assets = release.assets.iter();
+                let asset = assets.find(|asset| asset.name == name)?;
+                Some(asset.browser_download_url.clone())
+            };
+            let download = if installed {
+                let name = asset_name(&version)?;
+                let zip = url(&name)?;
+                url(&format!("{name}.sha256")).map(|checksum| Download { zip, checksum })
+            } else {
+                None
+            };
+            let page = release.html_url;
+            Some((
+                number,
+                Release {
+                    version,
+                    page,
+                    download,
+                },
+            ))
+        })
+        .max_by_key(|(number, _)| *number)
+        .map(|(_, release)| release)
 }
 
 /// Only plain releases count, such as 1.2.3: not 1.3.0-beta.
@@ -341,10 +353,11 @@ pub fn relaunch_if_asked() {
 mod tests {
     use super::*;
 
-    fn latest(tag: &str, assets: &[&str]) -> Latest {
-        Latest {
+    fn published(tag: &str, assets: &[&str]) -> Published {
+        Published {
             tag_name: tag.into(),
             html_url: format!("https://github.com/guan/sumi/releases/tag/{tag}"),
+            prerelease: false,
             assets: assets
                 .iter()
                 .map(|name| Asset {
@@ -357,35 +370,52 @@ mod tests {
 
     #[test]
     fn only_a_newer_plain_release_counts() {
-        assert_eq!(newer(latest("v0.4.0", &[]), "0.4.0", true), None);
-        assert_eq!(newer(latest("v0.3.9", &[]), "0.4.0", true), None);
-        assert_eq!(newer(latest("v0.5.0-beta", &[]), "0.4.0", true), None);
-        let release = newer(latest("v0.10.0", &[]), "0.9.1", true).unwrap();
+        let newest = |tags: &[&str]| {
+            let releases = tags.iter().map(|tag| published(tag, &[])).collect();
+            newest(releases, "0.9.1", false)
+        };
+        assert_eq!(newest(&[]), None);
+        assert_eq!(newest(&["v0.9.1", "v0.9.0", "v0.10.0-beta"]), None);
+        // By version, not by the order of the list.
+        let release = newest(&["v0.9.2", "v0.10.0", "v0.9.3"]).unwrap();
         assert_eq!(release.version, "0.10.0");
         assert_eq!(
             release.page,
             "https://github.com/guan/sumi/releases/tag/v0.10.0"
         );
+        let mut early = published("v1.0.0", &[]);
+        early.prerelease = true;
+        assert_eq!(super::newest(vec![early], "0.9.1", false), None);
     }
 
     #[test]
-    fn the_zip_for_this_system_is_installed_only_with_its_checksum() {
-        let Some(name) = asset_name("0.5.0") else {
+    fn an_installed_copy_skips_releases_without_its_zip() {
+        let (Some(old), Some(new)) = (asset_name("1.0.0"), asset_name("1.1.0")) else {
             return;
         };
-        let checksum = format!("{name}.sha256");
-        let both = latest("v0.5.0", &[&name, &checksum, "Other.zip"]);
-        let download = newer(both, "0.4.0", true).unwrap().download.unwrap();
-        assert_eq!(download.zip, format!("https://example.com/{name}"));
-        assert_eq!(download.checksum, format!("https://example.com/{checksum}"));
-
-        let zip_only = latest("v0.5.0", &[&name]);
-        assert_eq!(newer(zip_only, "0.4.0", true).unwrap().download, None);
-        let built_with_cargo = latest("v0.5.0", &[&name, &checksum]);
+        let releases = || {
+            vec![
+                published("v1.1.0", &["Other.zip", "Other.zip.sha256"]),
+                published("v1.0.0", &[&old, &format!("{old}.sha256")]),
+            ]
+        };
+        let release = newest(releases(), "0.9.0", true).unwrap();
+        assert_eq!(release.version, "1.0.0");
+        let download = release.download.unwrap();
+        assert_eq!(download.zip, format!("https://example.com/{old}"));
         assert_eq!(
-            newer(built_with_cargo, "0.4.0", false).unwrap().download,
-            None
+            download.checksum,
+            format!("https://example.com/{old}.sha256")
         );
+        assert_eq!(newest(releases(), "1.0.0", true), None);
+
+        // Without a checksum, the release can only be installed by hand.
+        let zip_only = vec![published("v1.1.0", &[&new])];
+        assert_eq!(newest(zip_only, "1.0.0", true).unwrap().download, None);
+
+        let built_with_cargo = newest(releases(), "0.9.0", false).unwrap();
+        assert_eq!(built_with_cargo.version, "1.1.0");
+        assert_eq!(built_with_cargo.download, None);
     }
 
     #[test]
