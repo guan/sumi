@@ -63,6 +63,8 @@ pub struct Login {
     pub forget: Arc<dyn Fn() + Send + Sync>,
     /// The login in use, as far as known without asking anyone.
     pub source: Arc<dyn Fn() -> Option<Source> + Send + Sync>,
+    /// The account of the login in use, asking GitHub. `None` if unknown.
+    pub account: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 impl Login {
@@ -73,6 +75,7 @@ impl Login {
             poll: Arc::new(auth::poll_login),
             forget: Arc::new(auth::forget_login),
             source: Arc::new(auth::source),
+            account: Arc::new(github::account),
         }
     }
 }
@@ -313,8 +316,18 @@ impl Sumi {
         cx.notify();
 
         let login = self.backend.login.clone();
+        let switching = self.switching;
         // Replacing or clearing the task stops polling.
         self.login_task = Some(cx.spawn_in(window, async move |this, cx| {
+            // Logging in again to the same account keeps the page's login and the saved lists.
+            let before = if switching {
+                let account = login.account.clone();
+                cx.background_executor()
+                    .spawn(async move { account() })
+                    .await
+            } else {
+                None
+            };
             let begin = login.begin.clone();
             let code = cx.background_executor().spawn(async move { begin() }).await;
             let code = match code {
@@ -348,8 +361,19 @@ impl Sumi {
                     Poll::Pending => {}
                     Poll::SlowDown(seconds) => interval = seconds,
                     Poll::Done => {
+                        let after = if switching {
+                            let account = login.account.clone();
+                            cx.background_executor()
+                                .spawn(async move { account() })
+                                .await
+                        } else {
+                            None
+                        };
+                        let same = before.is_some_and(|before| {
+                            after.is_some_and(|after| before.eq_ignore_ascii_case(&after))
+                        });
                         this.update_in(cx, |this, window, cx| {
-                            if std::mem::take(&mut this.switching) {
+                            if std::mem::take(&mut this.switching) && !same {
                                 this.forget_data(cx);
                             }
                             this.change_preferences(window, cx, |preferences| {

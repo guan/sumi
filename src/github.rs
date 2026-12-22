@@ -251,6 +251,18 @@ fn yes() -> bool {
 /// Enough to choose from. Other repositories can still be typed in.
 const REPO_PAGES: usize = 5;
 
+/// The name of the account that the login in use belongs to, or `None` if unknown.
+pub fn account() -> Option<String> {
+    #[derive(Deserialize)]
+    struct User {
+        login: String,
+    }
+    let (token, _) = auth::token().ok()?;
+    get_json::<User>(&agent(), &format!("{API}/user"), &token)
+        .ok()
+        .map(|user| user.login)
+}
+
 /// Repositories this login can write to, with likely ones first.
 pub fn fetch_repos() -> Result<(Vec<Repo>, Source), LoadError> {
     let (token, source) = auth::token()?;

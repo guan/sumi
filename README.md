@@ -55,7 +55,7 @@ The settings (Cmd-, or Ctrl-,) also have the theme: system, light or dark. GitHu
 
 - Text size, for the list and the GitHub pages
 - Caching pages, on or off, and refreshing all of them (Mac only)
-- Account: log in with another one, or log out. Logging out removes the login, the login of the page next to the list, and the saved lists and pages. Todos that were not sent yet stay. A login of the GitHub CLI itself is left alone, but not used until you ask for it
+- Account: log in with another one, or log out. Logging in again to the same account keeps everything; another account starts without the page's login and the saved lists. Logging out removes the login, the login of the page next to the list, and the saved lists and pages. Todos that were not sent yet stay. A login of the GitHub CLI itself is left alone, but not used until you ask for it
 
 To add a language, add its texts to `locales/app.yml`, its code to `LANGUAGES` in `src/language.rs`, and, for the Mac, `CFBundleLocalizations` in `scripts/bundle-mac.sh`. The tests check that nothing is missing.
 

@@ -2238,6 +2238,7 @@ mod tests {
             poll: Arc::new(|_| Poll::Pending),
             forget: Arc::new(|| {}),
             source: Arc::new(|| Some(Source::Browser)),
+            account: Arc::new(|| None),
         }
     }
 
@@ -3133,6 +3134,7 @@ mod tests {
             }),
             forget: Arc::new(|| {}),
             source: Arc::new(|| None),
+            account: Arc::new(|| None),
         };
         let (sumi, cx) = open_signed_out(login, access.clone(), cx);
         sumi.read_with(cx, |sumi, _| assert_eq!(sumi.guide, Some(Guide::Start)));
@@ -3187,6 +3189,7 @@ mod tests {
             }),
             forget: Arc::new(|| {}),
             source: Arc::new(|| None),
+            account: Arc::new(|| None),
         };
         let (sumi, cx) = open_signed_out(login, signed_out(), cx);
         cx.simulate_keystrokes("enter");
@@ -3468,6 +3471,22 @@ mod tests {
             assert_eq!(numbers(sumi, View::Inbox), [3]);
         });
         assert_eq!(cleared.get(), 1);
+
+        // Logging in again to the same account keeps the page's login, whatever the case.
+        let accounts = Arc::new(Mutex::new(vec!["guan", "Guan", "guan", "other"]));
+        sumi.update(cx, |sumi, _| {
+            sumi.backend.login.account =
+                Arc::new(move || Some(accounts.lock().unwrap().remove(0).into()));
+        });
+        switch(cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(cleared.get(), 1);
+
+        switch(cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(cleared.get(), 2);
     }
 
     #[gpui_kit::test]
