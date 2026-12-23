@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use ureq::{Agent, RequestBuilder, config::RedirectAuthHeaders};
 
 use crate::{
-    INBOX_LABEL, PRIORITY_LABEL,
+    INBOX_LABEL,
     auth::{self, AuthError, Source},
     drafts::Draft,
     due,
@@ -60,14 +60,12 @@ pub struct Label {
     pub name: String,
 }
 
-/// A change to one aspect of an issue.
+/// A change to an issue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
     State(State),
-    /// Whether the issue has the inbox label.
-    Inbox(bool),
-    /// Whether the issue has the high priority label.
-    Priority(bool),
+    /// Whether the issue has the label with this name.
+    Label(String, bool),
     /// The due date, or none to clear it.
     Due(Option<Date>),
     /// `from` is the title when editing started, to notice edits made elsewhere.
@@ -75,6 +73,8 @@ pub enum Edit {
         from: String,
         to: String,
     },
+    /// Sent in this order, up to the first that fails.
+    All(Vec<Edit>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -328,12 +328,26 @@ fn fetch_repos_with(api: &str, token: &str, source: Source) -> Result<Vec<Repo>,
 /// Sends only what changed, so edits made elsewhere are left alone.
 pub fn edit(repo: &str, number: u64, edit: &Edit) -> Result<(), EditError> {
     let (token, _) = auth::token().map_err(String::from)?;
+    edit_with(API, &token, repo, number, edit)
+}
+
+fn edit_with(
+    api: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+    edit: &Edit,
+) -> Result<(), EditError> {
     match edit {
-        Edit::State(state) => patch_state(API, &token, repo, number, *state)?,
-        Edit::Inbox(inbox) => set_label(API, &token, repo, number, INBOX_LABEL, *inbox)?,
-        Edit::Priority(on) => set_label(API, &token, repo, number, PRIORITY_LABEL, *on)?,
-        Edit::Title { from, to } => patch_title(API, &token, repo, number, from, to)?,
-        Edit::Due(date) => set_due(&agent(), API, &token, repo, number, *date)?,
+        Edit::State(state) => patch_state(api, token, repo, number, *state)?,
+        Edit::Label(name, on) => set_label(api, token, repo, number, name, *on)?,
+        Edit::Title { from, to } => patch_title(api, token, repo, number, from, to)?,
+        Edit::Due(date) => set_due(&agent(), api, token, repo, number, *date)?,
+        Edit::All(edits) => {
+            for edit in edits {
+                edit_with(api, token, repo, number, edit)?;
+            }
+        }
     }
     Ok(())
 }
@@ -723,7 +737,7 @@ fn fetch_labels(agent: &Agent, api: &str, token: &str, repo: &str) -> Result<Vec
 }
 
 /// Takes `#name` out of the text when the repository has that label.
-fn split_labels(text: &str, known: &[Label]) -> (String, Vec<String>) {
+pub fn split_labels(text: &str, known: &[Label]) -> (String, Vec<String>) {
     let mut labels = Vec::new();
     let mut words = Vec::new();
     for word in text.split_whitespace() {
@@ -1174,6 +1188,30 @@ pub mod tests {
 
         let (api, server) = serve(&[titled("new")]);
         assert_eq!(patch_title(&api, "t", "o/r", 7, "old", "new"), Ok(()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_title_changed_elsewhere_stops_the_edits_after_it() {
+        let edit = Edit::All(vec![
+            Edit::Title {
+                from: "old".into(),
+                to: "new".into(),
+            },
+            Edit::Label("dev".into(), true),
+        ]);
+        let labels = ("200 OK", r#"[{"name": "dev"}]"#.to_string());
+        let (api, server) = serve(&[titled("old"), titled("new"), labels]);
+        assert_eq!(edit_with(&api, "t", "o/r", 7, &edit), Ok(()));
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("POST /repos/o/r/issues/7/labels HTTP/1.1"));
+
+        // The server answers only the check, so a second request would fail.
+        let (api, server) = serve(&[titled("other")]);
+        assert_eq!(
+            edit_with(&api, "t", "o/r", 7, &edit),
+            Err(EditError::TitleChanged("other".into()))
+        );
         server.join().unwrap();
     }
 

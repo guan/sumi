@@ -102,6 +102,7 @@ The first build takes a while because it compiles every dependency. Later builds
 - [ ] The text size changes the list and the page
 - [ ] After logging out, the guide stays, also after a restart, and the page asks for a login again
 - [ ] `e` edits the title in place (`Enter` saves, `Esc` cancels), including through the IME, and `o` opens the issue in the browser
+- [ ] `#dev` and `@fri` typed while editing with `e` become a label and the due date, like in the input
 - [ ] The page of the selected todo appears on the right, after logging in there once. `Enter`, `Esc` and `r` work, and Cmd-C and Cmd-V work in its text fields
 - [ ] Going back to a page is immediate, and after a restart an unchanged page appears without waiting for GitHub (on a Mac)
 - [ ] On a Mac, a line at the bottom shows pages being cached, and disappears when done. **Refresh all** in the settings caches every page again

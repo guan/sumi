@@ -51,7 +51,8 @@ fn complete(text: &str, label: &str) -> String {
 }
 
 impl Sumi {
-    pub fn suggestions(&self, cx: &gpui_kit::App) -> Vec<String> {
+    /// The labels of the repository, and those in the list, which is there sooner.
+    pub fn known_labels(&self) -> Vec<String> {
         let mut labels = self.labels.clone();
         for issue in self.issues.iter().flatten() {
             for label in &issue.labels {
@@ -60,6 +61,11 @@ impl Sumi {
                 }
             }
         }
+        labels
+    }
+
+    pub fn suggestions(&self, cx: &gpui_kit::App) -> Vec<String> {
+        let mut labels = self.known_labels();
         labels.sort_by_key(|label| label.to_lowercase());
         suggestions(&self.input.read(cx).value(), &labels)
     }
