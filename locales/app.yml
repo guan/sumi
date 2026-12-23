@@ -1,7 +1,7 @@
 _version: 2
 add.placeholder:
-  en: "Write a todo"
-  ja: "やることを書く"
+  en: "e.g. Buy bread #shopping @tomorrow"
+  ja: "例: パンを買う #買い物 @明日"
 choose.add:
   en: "Let Sumi use more repositories"
   ja: "Sumiが使えるリポジトリを増やす"

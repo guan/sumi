@@ -15,7 +15,7 @@ pub struct Draft {
     /// Written into the issue body, to find out whether the issue was created.
     pub id: Uuid,
     pub text: String,
-    /// Taken out of the text when the todo was written, so `^tomorrow` keeps its meaning.
+    /// Taken out of the text when the todo was written, so `@tomorrow` keeps its meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<jiff::civil::Date>,
     /// An earlier request may have created the issue, so look for it before sending again.
