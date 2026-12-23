@@ -38,7 +38,7 @@ use std::{
 
 use auth::Source;
 use drafts::Draft;
-use github::{Edit, EditError, Issue, LoadError, Repo, SendError, State};
+use github::{Edit, EditError, Issue, Label, LoadError, Repo, SendError, State};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconNamed, Sizable as _, StyledExt as _,
     WindowExt as _,
@@ -231,13 +231,40 @@ struct Backend {
 #[derive(Default)]
 struct Change {
     state: Option<State>,
-    inbox: Option<bool>,
-    priority: Option<bool>,
+    labels: HashMap<String, bool>,
     due: Option<Option<Date>>,
     title: Option<String>,
+    /// What was typed as the title, to give it back if it cannot be saved.
+    typed: Option<String>,
     sending: bool,
     /// The seal is showing, and the row has not moved to the done view yet.
     sealing: bool,
+}
+
+impl Change {
+    fn remember(&mut self, edit: &Edit) {
+        match edit {
+            Edit::State(state) => self.state = Some(*state),
+            Edit::Label(name, on) => {
+                self.labels.insert(name.clone(), *on);
+            }
+            Edit::Due(due) => self.due = Some(*due),
+            Edit::Title { to, .. } => self.title = Some(to.clone()),
+            Edit::All(edits) => edits.iter().for_each(|edit| self.remember(edit)),
+        }
+    }
+
+    fn forget(&mut self, edit: &Edit) {
+        match edit {
+            Edit::State(_) => self.state = None,
+            Edit::Label(name, _) => {
+                self.labels.remove(name);
+            }
+            Edit::Due(_) => self.due = None,
+            Edit::Title { .. } => self.title = None,
+            Edit::All(edits) => edits.iter().for_each(|edit| self.forget(edit)),
+        }
+    }
 }
 
 /// Where the keys go, for the hints at the bottom.
@@ -342,14 +369,9 @@ fn apply_edit(issues: &mut Vec<Issue>, number: u64, edit: &Edit) {
     let issue = issues.iter_mut().find(|issue| issue.number == number);
     match edit {
         Edit::State(state) => move_to_state(issues, number, *state),
-        Edit::Inbox(inbox) => {
+        Edit::Label(name, on) => {
             if let Some(issue) = issue {
-                issue.set_label(INBOX_LABEL, *inbox);
-            }
-        }
-        Edit::Priority(on) => {
-            if let Some(issue) = issue {
-                issue.set_label(PRIORITY_LABEL, *on);
+                issue.set_label(name, *on);
             }
         }
         Edit::Title { to, .. } => {
@@ -360,6 +382,11 @@ fn apply_edit(issues: &mut Vec<Issue>, number: u64, edit: &Edit) {
         Edit::Due(due) => {
             if let Some(issue) = issue {
                 issue.set_due(*due);
+            }
+        }
+        Edit::All(edits) => {
+            for edit in edits {
+                apply_edit(issues, number, edit);
             }
         }
     }
@@ -882,11 +909,8 @@ impl Sumi {
             if !issues.iter().any(|issue| issue.number == number) {
                 issues.extend(current.filter(|issue| issue.number == number).cloned());
             }
-            if let Some(inbox) = change.inbox {
-                apply_edit(&mut issues, number, &Edit::Inbox(inbox));
-            }
-            if let Some(on) = change.priority {
-                apply_edit(&mut issues, number, &Edit::Priority(on));
+            for (name, on) in &change.labels {
+                apply_edit(&mut issues, number, &Edit::Label(name.clone(), *on));
             }
             if let Some(due) = change.due {
                 apply_edit(&mut issues, number, &Edit::Due(due));
@@ -1005,8 +1029,8 @@ impl Sumi {
         let number = issue.number;
         self.apply(
             number,
-            Edit::Inbox(!inbox),
-            Edit::Inbox(inbox),
+            Edit::Label(INBOX_LABEL.into(), !inbox),
+            Edit::Label(INBOX_LABEL.into(), inbox),
             name,
             window,
             cx,
@@ -1031,8 +1055,8 @@ impl Sumi {
         let number = issue.number;
         self.apply(
             number,
-            Edit::Priority(!on),
-            Edit::Priority(on),
+            Edit::Label(PRIORITY_LABEL.into(), !on),
+            Edit::Label(PRIORITY_LABEL.into(), on),
             name,
             window,
             cx,
@@ -1058,13 +1082,7 @@ impl Sumi {
             return;
         }
         change.sending = true;
-        match &edit {
-            Edit::State(state) => change.state = Some(*state),
-            Edit::Inbox(inbox) => change.inbox = Some(*inbox),
-            Edit::Priority(on) => change.priority = Some(*on),
-            Edit::Due(due) => change.due = Some(*due),
-            Edit::Title { to, .. } => change.title = Some(to.clone()),
-        }
+        change.remember(&edit);
         self.error = None;
         if edit == Edit::State(State::Closed) {
             change.sealing = true;
@@ -1090,17 +1108,13 @@ impl Sumi {
         cx.spawn_in(window, async move |this, cx| {
             let (result, edit) = result.await;
             this.update_in(cx, |this, window, cx| {
+                let mut typed = None;
                 if let Some(change) = this.changes.get_mut(&number) {
                     change.sending = false;
+                    typed = change.typed.take();
                     if result.is_err() {
                         change.sealing = false;
-                        match &edit {
-                            Edit::State(_) => change.state = None,
-                            Edit::Inbox(_) => change.inbox = None,
-                            Edit::Priority(_) => change.priority = None,
-                            Edit::Due(_) => change.due = None,
-                            Edit::Title { .. } => change.title = None,
-                        }
+                        change.forget(&edit);
                     }
                 }
                 let sent = result.is_ok();
@@ -1109,21 +1123,21 @@ impl Sumi {
                     Err(EditError::Failed(error)) => {
                         this.edit_issue(number, &undo);
                         this.error = Some(tr!(failure, title = title, error = error).into());
-                        if let Edit::Title { from, to } = edit {
-                            this.reopen_title(number, from, to, window, cx);
+                        if let Some(typed) = typed {
+                            this.reopen_title(number, typed, window, cx);
                         }
                     }
                     Err(EditError::TitleChanged(latest)) => {
-                        if let Edit::Title { from, to } = edit {
-                            let undo = Edit::Title {
-                                from,
-                                to: latest.clone(),
-                            };
-                            this.edit_issue(number, &undo);
-                            this.error =
-                                Some(tr!("error.title_changed", latest = latest, to = to).into());
-                            this.reopen_title(number, latest, to, window, cx);
-                        }
+                        this.edit_issue(number, &undo);
+                        let latest_title = Edit::Title {
+                            from: String::new(),
+                            to: latest.clone(),
+                        };
+                        this.edit_issue(number, &latest_title);
+                        let typed = typed.unwrap_or_default();
+                        this.error =
+                            Some(tr!("error.title_changed", latest = latest, to = typed).into());
+                        this.reopen_title(number, typed, window, cx);
                     }
                 }
                 if sent {
@@ -1255,18 +1269,20 @@ impl Sumi {
     fn reopen_title(
         &mut self,
         number: u64,
-        original: String,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selected = self.selected_issue().is_some_and(|i| i.number == number);
-        if selected && self.list_focus.is_focused(window) {
+        let issue = self.selected_issue().filter(|i| i.number == number);
+        if let Some(original) = issue.map(|issue| issue.title.clone())
+            && self.list_focus.is_focused(window)
+        {
             self.edit_title(number, original, text, window, cx);
         }
     }
 
-    /// Saves the title being edited. Blank or unchanged titles are not sent.
+    /// Saves the title being edited. Blank or unchanged titles are not sent. `#label` and `@date`
+    /// words become labels and the due date, like when adding a todo.
     fn commit_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Editing {
             number,
@@ -1280,16 +1296,52 @@ impl Sumi {
         if due {
             return self.commit_due(number, original, window, cx);
         }
-        let to = self.title_input.read(cx).value().trim().to_string();
-        if to.is_empty() || to == original {
+        let typed = self.title_input.read(cx).value().trim().to_string();
+        if typed.is_empty() || typed == original {
             return;
         }
-        let undo = Edit::Title {
-            from: to.clone(),
-            to: original.clone(),
+        let Some(issue) = self.issues.iter().flatten().find(|i| i.number == number) else {
+            return;
         };
-        let edit = Edit::Title { from: original, to };
+        let known: Vec<_> = self
+            .known_labels()
+            .into_iter()
+            .map(|name| Label { name })
+            .collect();
+        let (text, due) = due::split(&typed, due::today());
+        let (mut to, labels) = github::split_labels(&text, &known);
+        if to.is_empty() {
+            // Only a due date was typed.
+            to = original.clone();
+        }
+
+        // The title goes first, since nothing is sent if it was changed elsewhere.
+        let (mut edits, mut undos) = (Vec::new(), Vec::new());
+        if to != original {
+            undos.push(Edit::Title {
+                from: to.clone(),
+                to: original.clone(),
+            });
+            edits.push(Edit::Title { from: original, to });
+        }
+        for name in labels {
+            if !issue.has_label(&name) {
+                undos.push(Edit::Label(name.clone(), false));
+                edits.push(Edit::Label(name, true));
+            }
+        }
+        if due.is_some() && due != issue.due() {
+            undos.push(Edit::Due(issue.due()));
+            edits.push(Edit::Due(due));
+        }
+        if edits.is_empty() {
+            return;
+        }
+        let (edit, undo) = (Edit::All(edits), Edit::All(undos));
         self.apply(number, edit, undo, "error.rename", window, cx);
+        if let Some(change) = self.changes.get_mut(&number) {
+            change.typed = Some(typed);
+        }
     }
 
     fn cancel_title(&mut self, _: &CancelEdit, window: &mut Window, cx: &mut Context<Self>) {
@@ -3108,13 +3160,80 @@ mod tests {
             assert_eq!(title(sumi, 2), "b!");
             assert!(sumi.editing.is_none());
         });
-        let edit = |from: &str, to: &str| Edit::Title {
-            from: from.into(),
-            to: to.into(),
+        let edit = |from: &str, to: &str| {
+            Edit::All(vec![Edit::Title {
+                from: from.into(),
+                to: to.into(),
+            }])
         };
         assert_eq!(
             *sent.lock().unwrap(),
             [(3, edit("a", "ajx2")), (2, edit("b", "b!"))]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn labels_and_a_due_date_can_be_typed_while_editing(cx: &mut TestAppContext) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let apply: Apply = Arc::new(move |_, _, edit| {
+            let mut log = log.lock().unwrap();
+            log.push(edit.clone());
+            match log.len() {
+                1 => Err(EditError::Failed("失敗".into())),
+                _ => Ok(()),
+            }
+        });
+        let (sumi, cx) = open_backend(Arc::new(|_| Ok(issues())), apply, cx);
+        cx.run_until_parked();
+        let tomorrow = due::today().checked_add(jiff::ToSpan::days(1)).ok();
+        let state = |sumi: &Sumi| {
+            let issue = sumi.issues.iter().flatten().find(|i| i.number == 3);
+            let issue = issue.unwrap();
+            (issue.title.clone(), issue.has_label("dev"), issue.due())
+        };
+
+        // All of it is put back if it cannot be saved, and the words are there to try again.
+        cx.simulate_keystrokes("escape e");
+        cx.simulate_input("b #dev #none @明日 @someone");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        sumi.read_with(cx, |sumi, cx| {
+            assert_eq!(state(sumi), ("a".into(), false, None));
+            assert_eq!(
+                sumi.title_input.read(cx).value(),
+                "ab #dev #none @明日 @someone"
+            );
+        });
+
+        // Words that are neither a label nor a date stay in the title.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let title = "ab #none @someone".to_string();
+        sumi.read_with(cx, |sumi, _| {
+            assert_eq!(state(sumi), (title.clone(), true, tomorrow));
+            assert!(sumi.changes.is_empty());
+        });
+        let expected = Edit::All(vec![
+            Edit::Title {
+                from: "a".into(),
+                to: title.clone(),
+            },
+            Edit::Label("dev".into(), true),
+            Edit::Due(tomorrow),
+        ]);
+        assert_eq!(*sent.lock().unwrap(), [expected.clone(), expected]);
+
+        // Only what is new is sent.
+        cx.simulate_keystrokes("e");
+        cx.simulate_input(" #dev @今日");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let today = Some(due::today());
+        sumi.read_with(cx, |sumi, _| assert_eq!(state(sumi), (title, true, today)));
+        assert_eq!(
+            sent.lock().unwrap().last(),
+            Some(&Edit::All(vec![Edit::Due(today)]))
         );
     }
 
@@ -3125,7 +3244,13 @@ mod tests {
             move |_, _, edit| match calls.fetch_add(1, Ordering::SeqCst) {
                 0 => Err(EditError::TitleChanged("latest".into())),
                 _ => {
-                    assert!(matches!(edit, Edit::Title { from, .. } if from == "latest"));
+                    assert_eq!(
+                        *edit,
+                        Edit::All(vec![Edit::Title {
+                            from: "latest".into(),
+                            to: "ab".into()
+                        }])
+                    );
                     Ok(())
                 }
             },
