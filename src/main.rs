@@ -1223,7 +1223,7 @@ impl Sumi {
         let to = if text.is_empty() {
             None
         } else {
-            match due::parse(text.trim_start_matches('^'), today) {
+            match due::parse(text.trim_start_matches(due::MARK), today) {
                 Some(due) => Some(due),
                 None => {
                     self.error = Some(tr!("error.bad_due", text = text).into());
@@ -2852,7 +2852,7 @@ mod tests {
             sumi.backend.create = Arc::new(|_, _| Err(not_sent()));
         });
 
-        cx.simulate_input("本を返す ^+3");
+        cx.simulate_input("本を返す @+3");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         sumi.read_with(cx, |sumi, _| {

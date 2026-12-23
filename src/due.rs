@@ -1,17 +1,17 @@
-//! Due dates: the "Target date" issue field, written as `^fri` or `^12/20` in the input.
+//! Due dates: the "Target date" issue field, written as `@fri` or `@12/20` in the input.
 
 use jiff::{Timestamp, ToSpan as _, ZonedDateTime, civil::Date, tz::TimeZone};
 
 /// The name GitHub gives the date field in its starter set, so the same field works on GitHub.
 pub const FIELD: &str = "Target date";
 /// Starts a due date in the input, like `#` starts a label.
-const MARK: char = '^';
+pub const MARK: char = '@';
 
 pub fn today() -> Date {
     ZonedDateTime::now().date()
 }
 
-/// `^date` words become the due date (the last one wins). Words that are not dates stay.
+/// `@date` words become the due date (the last one wins). Words that are not dates stay.
 pub fn split(text: &str, today: Date) -> (String, Option<Date>) {
     let mut due = None;
     let mut words = Vec::new();
@@ -186,10 +186,10 @@ mod tests {
     #[test]
     fn the_due_word_is_taken_out_of_the_text() {
         assert_eq!(
-            split("本を返す ^金 #home", TODAY),
+            split("本を返す @金 #home", TODAY),
             ("本を返す #home".into(), Some(date(2026, 12, 25)))
         );
-        assert_eq!(split("x^2 ^later", TODAY), ("x^2 ^later".into(), None));
+        assert_eq!(split("a@b.c @later", TODAY), ("a@b.c @later".into(), None));
         assert_eq!(split("a  b", TODAY), ("a  b".into(), None));
     }
 
